@@ -1,0 +1,71 @@
+import type {
+  AccessMode,
+  EffortLevel,
+  FindingItem,
+  HeaderAuditReport,
+  JobItem,
+  ScopeConfig,
+  WorkspaceFileEntry,
+} from './schemas';
+
+export const KARO_MODELS = [
+  { id: 'deepseek/deepseek-v4-flash-0731', label: 'DeepSeek V4 Flash ($0.13/M · ZDR)' },
+  { id: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5 ($2/M · ZDR)' },
+  { id: 'openai/gpt-5.6-sol', label: 'GPT-5.6 Sol · Cyber ($4/M · ZDR)' },
+  { id: 'openai/gpt-5.3-codex', label: 'GPT-5.3 Codex ($1.75/M · ZDR)' },
+  { id: 'google/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen ($1.50/M · ZDR)' },
+  { id: 'ollama/qwen2.5-coder:14b', label: 'Local Ollama (127.0.0.1 · $0)' },
+] as const;
+
+export interface BrowserBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+}
+
+export interface AgentRunRequest {
+  prompt: string;
+  model: string;
+  effort: EffortLevel;
+  accessMode: AccessMode;
+}
+
+export interface AgentRunResult {
+  reply: string;
+  costUsd?: number;
+  blockedReason?: string;
+  ledgerValid: boolean;
+}
+
+export interface KaroDesktopApi {
+  getState: () => Promise<{
+    workspaceRoot: string;
+    scope: ScopeConfig;
+    hasVaultKey: boolean;
+    ledgerValid: boolean;
+    ledgerCount: number;
+    modifiedFiles: string[];
+    findings: FindingItem[];
+    jobs: JobItem[];
+  }>;
+  selectWorkspace: () => Promise<{ workspaceRoot: string; scope: ScopeConfig } | null>;
+  saveScope: (scope: Partial<Pick<ScopeConfig, 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork'>>) => Promise<ScopeConfig>;
+  listFiles: () => Promise<WorkspaceFileEntry[]>;
+  readFilePreview: (relPath: string) => Promise<{ ok: boolean; content?: string; error?: string }>;
+  setVaultKey: (apiKey: string) => Promise<{ saved: boolean }>;
+  clearVaultKey: () => Promise<{ cleared: boolean }>;
+  runAgentPrompt: (req: AgentRunRequest) => Promise<AgentRunResult>;
+  runTerminalCommand: (command: string, accessMode: AccessMode) => Promise<{ ok: boolean; jobId?: string; error?: string }>;
+  stopJob: (jobId: string) => Promise<{ stopped: boolean }>;
+  navigateBrowser: (url: string) => Promise<{ allowed: boolean; url: string; reason?: string }>;
+  setBrowserBounds: (bounds: BrowserBounds) => Promise<void>;
+  getBrowserAudit: () => Promise<HeaderAuditReport | null>;
+  createFixWorktree: (slug: string) => Promise<{ ok: boolean; branch?: string; path?: string; error?: string }>;
+  getWorktreeDiff: (slug: string) => Promise<{ ok: boolean; diff?: string; error?: string }>;
+  verifyLedger: () => Promise<{ valid: boolean; count: number; error?: string }>;
+  onTerminalData: (cb: (payload: { jobId: string; chunk: string }) => void) => () => void;
+  onBrowserEvent: (cb: (payload: { url: string; blocked?: string; audit?: HeaderAuditReport }) => void) => () => void;
+  onJobsChanged: (cb: (jobs: JobItem[]) => void) => () => void;
+}

@@ -1,0 +1,714 @@
+import { FitAddon } from '@xterm/addon-fit';
+import { Terminal } from '@xterm/xterm';
+import {
+  Activity,
+  FolderOpen,
+  GitBranch,
+  Globe,
+  KeyRound,
+  Lock,
+  Play,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Terminal as TerminalIcon,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { KARO_MODELS } from '@shared/ipc';
+import type {
+  AccessMode,
+  ChatMessage,
+  EffortLevel,
+  HeaderAuditReport,
+  JobItem,
+  ScopeConfig,
+  WorkspaceFileEntry,
+} from '@shared/schemas';
+
+type WorkbenchTab = 'browser' | 'terminal' | 'diff' | 'jobs';
+
+export default function App() {
+  const [workspaceRoot, setWorkspaceRoot] = useState<string>('');
+  const [scope, setScope] = useState<ScopeConfig | null>(null);
+  const [files, setFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [selectedFilePreview, setSelectedFilePreview] = useState<{ path: string; content: string } | null>(null);
+  const [hasVaultKey, setHasVaultKey] = useState(false);
+  const [ledgerStatus, setLedgerStatus] = useState<{ valid: boolean; count: number }>({ valid: true, count: 0 });
+  const [jobs, setJobs] = useState<JobItem[]>([]);
+
+  const [accessMode, setAccessMode] = useState<AccessMode>('workspace');
+  const [model, setModel] = useState<string>(KARO_MODELS[0].id);
+  const [effort, setEffort] = useState<EffortLevel>('medium');
+  const [prompt, setPrompt] = useState('');
+  const [messages, setMessages] = useState<ChatMessage[]>([
+    {
+      id: 'welcome',
+      role: 'system',
+      content: 'Karo ready. Lock your target scope, browse safely inside the scoped viewport, or run isolated worktree audits.',
+      createdAt: new Date().toISOString(),
+    },
+  ]);
+  const [sending, setSending] = useState(false);
+
+  const [showFiles, setShowFiles] = useState(true);
+  const [activeTab, setActiveTab] = useState<WorkbenchTab>('browser');
+
+  // Browser state
+  const [browserUrl, setBrowserUrl] = useState('https://example.com');
+  const [browserNotice, setBrowserNotice] = useState<string | null>(null);
+  const [headerAudit, setHeaderAudit] = useState<HeaderAuditReport | null>(null);
+  const browserMountRef = useRef<HTMLDivElement>(null);
+
+  // Terminal state
+  const termMountRef = useRef<HTMLDivElement>(null);
+  const termInstanceRef = useRef<Terminal | null>(null);
+  const [termCommand, setTermCommand] = useState('git status');
+
+  // Worktree / Diff state
+  const [worktreeSlug, setWorktreeSlug] = useState('security-fix-01');
+  const [worktreeDiff, setWorktreeDiff] = useState<string>('');
+
+  // Modals
+  const [showScopeModal, setShowScopeModal] = useState(false);
+  const [scopeAllowedInput, setScopeAllowedInput] = useState('');
+  const [scopeDeniedInput, setScopeDeniedInput] = useState('');
+  const [scopePrivateNet, setScopePrivateNet] = useState(false);
+  const [showVaultModal, setShowVaultModal] = useState(false);
+  const [vaultKeyInput, setVaultKeyInput] = useState('');
+
+  async function refreshState() {
+    const s = await window.karoApi.getState();
+    setWorkspaceRoot(s.workspaceRoot);
+    setScope(s.scope);
+    setScopeAllowedInput(s.scope.allowedTargets.join(', '));
+    setScopeDeniedInput(s.scope.deniedTargets.join(', '));
+    setScopePrivateNet(s.scope.allowPrivateNetwork);
+    setHasVaultKey(s.hasVaultKey);
+    setLedgerStatus({ valid: s.ledgerValid, count: s.ledgerCount });
+    setJobs(s.jobs);
+    setFiles(await window.karoApi.listFiles());
+  }
+
+  useEffect(() => {
+    void refreshState();
+
+    const offTerm = window.karoApi.onTerminalData((payload) => {
+      termInstanceRef.current?.write(payload.chunk.replace(/\r?\n/g, '\r\n'));
+    });
+    const offBrowser = window.karoApi.onBrowserEvent((ev) => {
+      setBrowserUrl(ev.url);
+      if (ev.blocked) setBrowserNotice(`Blocked by scope: ${ev.blocked}`);
+      if (ev.audit) {
+        setHeaderAudit(ev.audit);
+        setBrowserNotice(null);
+      }
+    });
+    const offJobs = window.karoApi.onJobsChanged((next) => setJobs(next));
+    return () => {
+      offTerm();
+      offBrowser();
+      offJobs();
+    };
+  }, []);
+
+  // Mount xterm.js once
+  useEffect(() => {
+    if (!termMountRef.current || termInstanceRef.current) return;
+    const term = new Terminal({
+      fontFamily: 'Geist Mono, JetBrains Mono, Consolas, monospace',
+      fontSize: 12,
+      lineHeight: 1.35,
+      convertEol: true,
+      theme: { background: '#08080A', foreground: '#E4E4E7', cursor: '#3B82F6' },
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(termMountRef.current);
+    fit.fit();
+    term.writeln('Karo Scoped Terminal Ready (shell: false · ScopeEngine enforced)');
+    termInstanceRef.current = term;
+
+    const ro = new ResizeObserver(() => fit.fit());
+    ro.observe(termMountRef.current);
+    return () => {
+      ro.disconnect();
+      term.dispose();
+      termInstanceRef.current = null;
+    };
+  }, []);
+
+  // Sync Electron WebContentsView bounds with Browser mount div
+  useEffect(() => {
+    const syncBounds = () => {
+      const el = browserMountRef.current;
+      const shouldShow = activeTab === 'browser' && !showScopeModal && !showVaultModal && Boolean(el);
+      if (!shouldShow || !el) {
+        void window.karoApi.setBrowserBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      void window.karoApi.setBrowserBounds({
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height,
+        visible: true,
+      });
+    };
+
+    syncBounds();
+    window.addEventListener('resize', syncBounds);
+    const ro = browserMountRef.current ? new ResizeObserver(syncBounds) : null;
+    if (browserMountRef.current && ro) ro.observe(browserMountRef.current);
+    return () => {
+      window.removeEventListener('resize', syncBounds);
+      ro?.disconnect();
+    };
+  }, [activeTab, showFiles, showScopeModal, showVaultModal, headerAudit, browserNotice]);
+
+  async function handlePickWorkspace() {
+    const picked = await window.karoApi.selectWorkspace();
+    if (picked) await refreshState();
+  }
+
+  async function handleSendPrompt() {
+    const text = prompt.trim();
+    if (!text || sending) return;
+    setPrompt('');
+    const userMsg: ChatMessage = {
+      id: `u-${Date.now()}`,
+      role: 'user',
+      content: text,
+      createdAt: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, userMsg]);
+    setSending(true);
+    try {
+      const res = await window.karoApi.runAgentPrompt({ prompt: text, model, effort, accessMode });
+      setLedgerStatus((prev) => ({ ...prev, valid: res.ledgerValid }));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          content: res.blockedReason ? `Blocked / Error: ${res.blockedReason}` : res.reply,
+          model,
+          costUsd: res.costUsd,
+          createdAt: new Date().toISOString(),
+        },
+      ]);
+      await refreshState();
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function handleRunTerminal() {
+    const cmd = termCommand.trim();
+    if (!cmd) return;
+    termInstanceRef.current?.writeln(`\r\n$ ${cmd}`);
+    const res = await window.karoApi.runTerminalCommand(cmd, accessMode);
+    if (!res.ok) {
+      termInstanceRef.current?.writeln(`[BLOCKED] ${res.error ?? 'Denied by scope'}`);
+    }
+    await refreshState();
+  }
+
+  async function handleNavigate() {
+    setBrowserNotice(null);
+    const res = await window.karoApi.navigateBrowser(browserUrl);
+    if (!res.allowed) {
+      setBrowserNotice(`Blocked: ${res.reason ?? 'Outside scope'}`);
+    }
+    await refreshState();
+  }
+
+  async function handleSaveScope() {
+    const parseList = (raw: string) =>
+      raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    await window.karoApi.saveScope({
+      allowedTargets: parseList(scopeAllowedInput),
+      deniedTargets: parseList(scopeDeniedInput),
+      allowPrivateNetwork: scopePrivateNet,
+    });
+    setShowScopeModal(false);
+    await refreshState();
+  }
+
+  async function handleSaveVault() {
+    if (!vaultKeyInput.trim()) return;
+    await window.karoApi.setVaultKey(vaultKeyInput);
+    setVaultKeyInput('');
+    setShowVaultModal(false);
+    await refreshState();
+  }
+
+  async function handleCreateWorktree() {
+    const res = await window.karoApi.createFixWorktree(worktreeSlug);
+    if (res.ok) {
+      const d = await window.karoApi.getWorktreeDiff(worktreeSlug);
+      setWorktreeDiff(d.ok ? (d.diff ?? '') : (d.error ?? ''));
+    } else {
+      setWorktreeDiff(`Error: ${res.error ?? 'Failed'}`);
+    }
+    await refreshState();
+  }
+
+  async function handleLoadDiff() {
+    const d = await window.karoApi.getWorktreeDiff(worktreeSlug);
+    setWorktreeDiff(d.ok ? (d.diff ?? '') : (d.error ?? ''));
+  }
+
+  async function handleFileClick(f: WorkspaceFileEntry) {
+    if (f.isDir) return;
+    const res = await window.karoApi.readFilePreview(f.path);
+    if (res.ok && res.content !== undefined) {
+      setSelectedFilePreview({ path: f.path, content: res.content });
+    }
+  }
+
+  const activeJobCount = jobs.filter((j) => j.status === 'running').length;
+
+  return (
+    <div className="flex h-[100dvh] w-full flex-col bg-[#08080A] text-[#FAFAFA] text-xs">
+      {/* Top Bar */}
+      <header className="flex h-11 shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#0F0F12] px-3">
+        <div className="flex items-center gap-3">
+          <span className="font-mono text-sm font-semibold tracking-tight text-white">KARO</span>
+          <button
+            type="button"
+            onClick={() => void handlePickWorkspace()}
+            className="flex items-center gap-1.5 rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 font-mono text-[11px] text-zinc-300 hover:border-white/20 hover:text-white"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-zinc-400" />
+            <span className="max-w-[240px] truncate">{workspaceRoot || 'Select Folder'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowScopeModal(true)}
+            className="flex items-center gap-1.5 rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 font-mono text-[11px] text-zinc-300 hover:border-blue-500/40"
+          >
+            <Lock className="h-3.5 w-3.5 text-emerald-400" />
+            <span>
+              Scope: {scope?.allowedTargets.length ? scope.allowedTargets.join(', ') : 'Repo-Only (Strict)'}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowFiles((v) => !v)}
+            className={`rounded border px-2 py-1 text-[11px] ${
+              showFiles ? 'border-white/20 bg-white/10 text-white' : 'border-white/[0.08] text-zinc-400'
+            }`}
+          >
+            Files
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowVaultModal(true)}
+            className="flex items-center gap-1.5 rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 text-[11px] text-zinc-300 hover:border-white/20"
+          >
+            <KeyRound className={`h-3.5 w-3.5 ${hasVaultKey ? 'text-emerald-400' : 'text-amber-400'}`} />
+            <span>{hasVaultKey ? 'Vault Ready' : 'Set API Key'}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main 3-Pane Split */}
+      <div className="flex min-h-0 flex-1">
+        {/* Left Rail: Scope & Files */}
+        {showFiles && (
+          <aside className="flex w-60 shrink-0 flex-col border-r border-white/[0.08] bg-[#0B0B0E]">
+            <div className="border-b border-white/[0.08] px-3 py-2 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+              Project Tree
+            </div>
+            <div className="flex-1 overflow-y-auto p-1.5 font-mono text-[11px]">
+              {files.map((f) => (
+                <button
+                  key={f.path}
+                  type="button"
+                  onClick={() => void handleFileClick(f)}
+                  className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-zinc-300 hover:bg-white/[0.05] hover:text-white"
+                >
+                  <span className="truncate">{f.isDir ? `${f.name}/` : f.path}</span>
+                  {f.modified && <span className="ml-1 text-[10px] text-amber-400">M</span>}
+                </button>
+              ))}
+            </div>
+            {selectedFilePreview && (
+              <div className="h-44 border-t border-white/[0.08] bg-[#08080A] p-2">
+                <div className="mb-1 flex items-center justify-between font-mono text-[10px] text-zinc-400">
+                  <span className="truncate">{selectedFilePreview.path}</span>
+                  <button type="button" onClick={() => setSelectedFilePreview(null)} className="text-zinc-500 hover:text-white">
+                    ×
+                  </button>
+                </div>
+                <pre className="h-32 overflow-auto font-mono text-[10px] leading-relaxed text-zinc-300">
+                  {selectedFilePreview.content}
+                </pre>
+              </div>
+            )}
+          </aside>
+        )}
+
+        {/* Center Pane: Scoped Agent Chat */}
+        <section className="flex min-w-[340px] flex-1 flex-col border-r border-white/[0.08] bg-[#08080A]">
+          <div className="flex-1 space-y-3 overflow-y-auto p-4">
+            {messages.map((m) => (
+              <div
+                key={m.id}
+                className={`rounded border p-3 ${
+                  m.role === 'user'
+                    ? 'ml-8 border-blue-500/30 bg-blue-950/20'
+                    : m.role === 'system'
+                      ? 'border-white/[0.08] bg-[#0F0F12] text-zinc-400'
+                      : 'mr-4 border-white/[0.08] bg-[#0F0F12]'
+                }`}
+              >
+                <div className="mb-1 flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                  <span>{m.role}</span>
+                  {typeof m.costUsd === 'number' && (
+                    <span className="tabular-nums text-emerald-400">${m.costUsd.toFixed(5)}</span>
+                  )}
+                </div>
+                <div className="whitespace-pre-wrap leading-relaxed text-zinc-100">{m.content}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* 3-Pill Prompt Bar */}
+          <div className="border-t border-white/[0.08] bg-[#0F0F12] p-3">
+            <textarea
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSendPrompt();
+                }
+              }}
+              placeholder="Ask Karo to audit an endpoint, inspect passive headers, or draft a fix in an isolated worktree..."
+              rows={2}
+              className="w-full resize-none rounded border border-white/[0.08] bg-[#08080A] p-2.5 text-xs text-white placeholder-zinc-500 focus:border-blue-500/50 focus:outline-none"
+            />
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  aria-label="Access Mode"
+                  value={accessMode}
+                  onChange={(e) => setAccessMode(e.target.value as AccessMode)}
+                  className="rounded border border-white/[0.08] bg-[#141418] px-2 py-1 font-mono text-[11px] text-zinc-200 focus:outline-none"
+                >
+                  <option value="read-only">Access: Read-Only</option>
+                  <option value="workspace">Access: Workspace</option>
+                  <option value="full">Access: Full</option>
+                </select>
+
+                <select
+                  aria-label="AI Model"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  className="max-w-[215px] rounded border border-white/[0.08] bg-[#141418] px-2 py-1 font-mono text-[11px] text-zinc-200 focus:outline-none"
+                >
+                  {KARO_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Reasoning Effort"
+                  value={effort}
+                  onChange={(e) => setEffort(e.target.value as EffortLevel)}
+                  className="rounded border border-white/[0.08] bg-[#141418] px-2 py-1 font-mono text-[11px] text-zinc-200 focus:outline-none"
+                >
+                  <option value="low">Effort: Low</option>
+                  <option value="medium">Effort: Med</option>
+                  <option value="high">Effort: High</option>
+                </select>
+              </div>
+
+              <button
+                type="button"
+                disabled={sending || !prompt.trim()}
+                onClick={() => void handleSendPrompt()}
+                className="flex items-center gap-1.5 rounded bg-blue-600 px-3 py-1 font-medium text-white hover:bg-blue-500 disabled:opacity-40"
+              >
+                <Play className="h-3 w-3" />
+                <span>{sending ? 'Running...' : 'Run'}</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Right Workbench Pane */}
+        <section className="flex w-[44%] min-w-[400px] shrink-0 flex-col bg-[#08080A]">
+          <div className="flex border-b border-white/[0.08] bg-[#0F0F12] px-2 pt-1.5">
+            {(
+              [
+                { id: 'browser', label: 'Browser', icon: Globe },
+                { id: 'terminal', label: 'Terminal', icon: TerminalIcon },
+                { id: 'diff', label: 'Proof & Diff', icon: GitBranch },
+                { id: 'jobs', label: `Jobs (${activeJobCount})`, icon: Activity },
+              ] as const
+            ).map((t) => {
+              const Icon = t.icon;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setActiveTab(t.id)}
+                  className={`flex items-center gap-1.5 border-b-2 px-3 py-1.5 font-mono text-[11px] ${
+                    activeTab === t.id
+                      ? 'border-blue-500 text-white'
+                      : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{t.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Browser Tab */}
+          <div className={`flex flex-1 flex-col ${activeTab === 'browser' ? 'flex' : 'hidden'}`}>
+            <div className="flex items-center gap-2 border-b border-white/[0.08] bg-[#0F0F12] p-2">
+              <input
+                value={browserUrl}
+                onChange={(e) => setBrowserUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleNavigate();
+                }}
+                placeholder="https://staging.example.com"
+                className="flex-1 rounded border border-white/[0.08] bg-[#08080A] px-2.5 py-1 font-mono text-[11px] text-white focus:border-blue-500/50 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleNavigate()}
+                className="rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 font-mono text-[11px] text-zinc-200 hover:border-white/20"
+              >
+                Go
+              </button>
+            </div>
+
+            {browserNotice && (
+              <div className="flex items-center gap-2 border-b border-red-500/30 bg-red-950/30 px-3 py-1.5 font-mono text-[11px] text-red-300">
+                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                <span>{browserNotice}</span>
+              </div>
+            )}
+
+            {headerAudit && (
+              <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.08] bg-[#0B0B0E] px-3 py-1.5 font-mono text-[10px] tabular-nums">
+                <span className="text-zinc-400">Headers Score: {headerAudit.score}%</span>
+                {headerAudit.checks.map((c) => (
+                  <span
+                    key={c.header}
+                    title={c.detail}
+                    className={`rounded px-1.5 py-0.5 ${
+                      c.status === 'pass'
+                        ? 'bg-emerald-950/60 text-emerald-300'
+                        : c.status === 'warn'
+                          ? 'bg-amber-950/60 text-amber-300'
+                          : 'bg-red-950/60 text-red-300'
+                    }`}
+                  >
+                    {c.header.split(' ')[0]}: {c.status.toUpperCase()}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div ref={browserMountRef} className="relative flex-1 bg-[#08080A]">
+              <div className="flex h-full items-center justify-center font-mono text-[11px] text-zinc-600">
+                Scope-locked browser ready. Add target to Scope first, then navigate.
+              </div>
+            </div>
+          </div>
+
+          {/* Terminal Tab */}
+          <div className={`flex flex-1 flex-col ${activeTab === 'terminal' ? 'flex' : 'hidden'}`}>
+            <div className="flex items-center gap-2 border-b border-white/[0.08] bg-[#0F0F12] p-2">
+              <input
+                value={termCommand}
+                onChange={(e) => setTermCommand(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleRunTerminal();
+                }}
+                placeholder="git status"
+                className="flex-1 rounded border border-white/[0.08] bg-[#08080A] px-2.5 py-1 font-mono text-[11px] text-white focus:border-blue-500/50 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleRunTerminal()}
+                className="rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 font-mono text-[11px] text-zinc-200 hover:border-white/20"
+              >
+                Exec
+              </button>
+            </div>
+            <div ref={termMountRef} className="min-h-0 flex-1 bg-[#08080A] p-2" />
+          </div>
+
+          {/* Proof & Diff Tab */}
+          <div className={`flex flex-1 flex-col p-3 ${activeTab === 'diff' ? 'flex' : 'hidden'}`}>
+            <div className="mb-2 flex items-center gap-2">
+              <input
+                value={worktreeSlug}
+                onChange={(e) => setWorktreeSlug(e.target.value)}
+                placeholder="fix-idor-01"
+                className="flex-1 rounded border border-white/[0.08] bg-[#0F0F12] px-2.5 py-1 font-mono text-[11px] text-white"
+              />
+              <button
+                type="button"
+                onClick={() => void handleCreateWorktree()}
+                className="rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 font-mono text-[11px] text-zinc-200 hover:border-white/20"
+              >
+                Create Worktree
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLoadDiff()}
+                className="rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 font-mono text-[11px] text-zinc-200 hover:border-white/20"
+              >
+                Load Diff
+              </button>
+            </div>
+            <pre className="flex-1 overflow-auto rounded border border-white/[0.08] bg-[#0B0B0E] p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
+              {worktreeDiff || 'Create an isolated karo/fix-<slug> worktree to stage and verify patches without touching main.'}
+            </pre>
+          </div>
+
+          {/* Jobs Tab */}
+          <div className={`flex flex-1 flex-col overflow-y-auto p-3 ${activeTab === 'jobs' ? 'flex' : 'hidden'}`}>
+            {jobs.length === 0 ? (
+              <div className="font-mono text-[11px] text-zinc-500">No jobs recorded yet in this session.</div>
+            ) : (
+              <div className="space-y-2">
+                {jobs.map((j) => (
+                  <div key={j.id} className="flex items-center justify-between rounded border border-white/[0.08] bg-[#0F0F12] px-3 py-2 font-mono text-[11px]">
+                    <div>
+                      <div className="text-zinc-200">{j.label}</div>
+                      <div className="text-[10px] text-zinc-500">
+                        {j.kind} · {j.status}
+                      </div>
+                    </div>
+                    {j.status === 'running' && (
+                      <button
+                        type="button"
+                        onClick={() => void window.karoApi.stopJob(j.id)}
+                        className="flex items-center gap-1 rounded border border-red-500/40 bg-red-950/40 px-2 py-1 text-[10px] text-red-300"
+                      >
+                        <Square className="h-2.5 w-2.5" /> Stop
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Status Bar */}
+      <footer className="flex h-7 shrink-0 items-center justify-between border-t border-white/[0.08] bg-[#0F0F12] px-3 font-mono text-[10px] tabular-nums text-zinc-400">
+        <div className="flex items-center gap-3">
+          <span className="flex items-center gap-1">
+            <ShieldCheck className={`h-3 w-3 ${ledgerStatus.valid ? 'text-emerald-400' : 'text-red-400'}`} />
+            Audit Ledger: {ledgerStatus.valid ? `VERIFIED (${ledgerStatus.count} entries)` : 'TAMPER DETECTED'}
+          </span>
+          <span>Mode: {accessMode}</span>
+        </div>
+        <span>Zero-Markup Engine · AIRouter / Ollama</span>
+      </footer>
+
+      {/* Scope Modal */}
+      {showScopeModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded border border-white/[0.12] bg-[#0F0F12] p-4">
+            <h2 className="mb-3 font-mono text-sm font-semibold text-white">Engagement Scope Policy</h2>
+            <label className="mb-1 block font-mono text-[11px] text-zinc-400">
+              Allowed Targets (comma-separated domains, *.subdomains, or CIDR)
+            </label>
+            <input
+              value={scopeAllowedInput}
+              onChange={(e) => setScopeAllowedInput(e.target.value)}
+              placeholder="staging.example.com, *.staging.example.com"
+              className="mb-3 w-full rounded border border-white/[0.08] bg-[#08080A] px-2.5 py-1.5 font-mono text-xs text-white"
+            />
+            <label className="mb-1 block font-mono text-[11px] text-zinc-400">Denied Targets (always override)</label>
+            <input
+              value={scopeDeniedInput}
+              onChange={(e) => setScopeDeniedInput(e.target.value)}
+              placeholder="prod.example.com, db.staging.example.com"
+              className="mb-3 w-full rounded border border-white/[0.08] bg-[#08080A] px-2.5 py-1.5 font-mono text-xs text-white"
+            />
+            <label className="mb-4 flex items-center gap-2 font-mono text-[11px] text-zinc-300">
+              <input
+                type="checkbox"
+                checked={scopePrivateNet}
+                onChange={(e) => setScopePrivateNet(e.target.checked)}
+              />
+              Allow private/loopback network targets (e.g., localhost testing)
+            </label>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setShowScopeModal(false)} className="rounded border border-white/[0.08] px-3 py-1 text-zinc-300">
+                Cancel
+              </button>
+              <button type="button" onClick={() => void handleSaveScope()} className="rounded bg-blue-600 px-3 py-1 text-white">
+                Save Scope
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Vault Modal */}
+      {showVaultModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-md rounded border border-white/[0.12] bg-[#0F0F12] p-4">
+            <h2 className="mb-2 font-mono text-sm font-semibold text-white">Encrypted KeyVault (DPAPI)</h2>
+            <p className="mb-3 text-[11px] text-zinc-400">
+              Your AIRouter API key is encrypted at rest via OS safeStorage and never exposed to the UI.
+            </p>
+            <input
+              type="password"
+              value={vaultKeyInput}
+              onChange={(e) => setVaultKeyInput(e.target.value)}
+              placeholder="sk-air-v1-..."
+              className="mb-4 w-full rounded border border-white/[0.08] bg-[#08080A] px-2.5 py-1.5 font-mono text-xs text-white"
+            />
+            <div className="flex justify-between">
+              <button
+                type="button"
+                onClick={async () => {
+                  await window.karoApi.clearVaultKey();
+                  setShowVaultModal(false);
+                  await refreshState();
+                }}
+                className="rounded border border-red-500/40 px-3 py-1 text-red-300"
+              >
+                Clear Key
+              </button>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => setShowVaultModal(false)} className="rounded border border-white/[0.08] px-3 py-1 text-zinc-300">
+                  Cancel
+                </button>
+                <button type="button" onClick={() => void handleSaveVault()} className="rounded bg-blue-600 px-3 py-1 text-white">
+                  Store Encrypted
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

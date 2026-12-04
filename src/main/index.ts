@@ -5,15 +5,74 @@ import path from 'node:path';
 import type { AgentRunRequest, BrowserBounds } from '@shared/ipc';
 import type { AccessMode, FindingItem, HeaderAuditReport, JobItem, WorkspaceFileEntry } from '@shared/schemas';
 import { analyzeSecurityHeaders } from '@core/browser/headerAudit';
-import { getKaroDir, KaroRuntime } from '@core/karoRuntime';
+import { KaroRuntime } from '@core/karoRuntime';
 import { redactSecrets } from '@core/security/sanitizer';
 import { KeyVault } from './keyVault';
 
 let mainWindow: BrowserWindow | null = null;
 let targetBrowserView: WebContentsView | null = null;
-let runtime = new KaroRuntime(process.cwd());
-let vault = new KeyVault(getKaroDir(process.cwd()));
+let runtime!: KaroRuntime;
+let vault!: KeyVault;
 let lastBrowserAudit: HeaderAuditReport | null = null;
+
+interface DesktopSettings {
+  lastWorkspace?: string;
+}
+
+function getSettingsPath(): string {
+  return path.join(app.getPath('userData'), 'settings.json');
+}
+
+function loadDesktopSettings(): DesktopSettings {
+  try {
+    const file = getSettingsPath();
+    if (!fs.existsSync(file)) return {};
+    return JSON.parse(fs.readFileSync(file, 'utf8')) as DesktopSettings;
+  } catch {
+    return {};
+  }
+}
+
+function saveLastWorkspace(workspaceRoot: string): void {
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true });
+    fs.writeFileSync(getSettingsPath(), JSON.stringify({ lastWorkspace: workspaceRoot }, null, 2), 'utf8');
+  } catch {
+    // Non-fatal persistence miss
+  }
+}
+
+function isExistingDirectory(candidate: string | undefined): candidate is string {
+  if (!candidate) return false;
+  try {
+    return fs.existsSync(candidate) && fs.statSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves a writable workspace root for both dev (`electron-vite dev`) and packaged `.exe` launches
+ * so desktop shortcuts starting in Program Files or System32 never write `.karo/` into read-only paths.
+ */
+function resolveInitialWorkspaceRoot(): string {
+  const cliArgs = process.argv.slice(app.isPackaged ? 1 : 2);
+  for (const arg of cliArgs) {
+    if (!arg || arg.startsWith('-') || arg === '.') continue;
+    const resolved = path.resolve(arg);
+    if (isExistingDirectory(resolved)) return resolved;
+  }
+  if (isExistingDirectory(process.env.KARO_WORKSPACE)) {
+    return path.resolve(process.env.KARO_WORKSPACE);
+  }
+  const saved = loadDesktopSettings().lastWorkspace;
+  if (isExistingDirectory(saved)) return saved;
+  if (!app.isPackaged) return process.cwd();
+
+  const fallback = path.join(app.getPath('documents'), 'KaroWorkspace');
+  fs.mkdirSync(fallback, { recursive: true });
+  return fallback;
+}
 const activeProcesses = new Map<string, ChildProcess>();
 const jobs: JobItem[] = [];
 const findings: FindingItem[] = [];
@@ -126,7 +185,7 @@ function createWindow(): void {
     const isDev = Boolean(process.env.ELECTRON_RENDERER_URL);
     const csp = isDev
       ? "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: http://localhost:*; img-src 'self' data:;"
-      : "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none';";
+      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none';";
 
     callback({
       responseHeaders: {
@@ -138,6 +197,7 @@ function createWindow(): void {
     });
   });
 
+  const iconCandidate = path.join(__dirname, '../../build/icon.png');
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -145,6 +205,7 @@ function createWindow(): void {
     minHeight: 700,
     backgroundColor: '#08080A',
     title: 'Karo — Autonomous AppSec Studio',
+    ...(fs.existsSync(iconCandidate) ? { icon: iconCandidate } : {}),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -201,7 +262,7 @@ function registerIpc(): void {
     if (picked.canceled || !picked.filePaths[0]) return null;
     const nextRoot = picked.filePaths[0];
     runtime = new KaroRuntime(nextRoot);
-    vault = new KeyVault(getKaroDir(nextRoot));
+    saveLastWorkspace(nextRoot);
     return { workspaceRoot: nextRoot, scope: runtime.getScope() };
   });
 
@@ -377,6 +438,9 @@ function registerIpc(): void {
 }
 
 void app.whenReady().then(() => {
+  const initialRoot = resolveInitialWorkspaceRoot();
+  runtime = new KaroRuntime(initialRoot);
+  vault = new KeyVault(app.getPath('userData'));
   registerIpc();
   createWindow();
   app.on('activate', () => {

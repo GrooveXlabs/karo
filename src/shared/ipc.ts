@@ -1,5 +1,6 @@
 import type {
   AccessMode,
+  AgentStepTrace,
   EffortLevel,
   FindingItem,
   HeaderAuditReport,
@@ -10,6 +11,8 @@ import type {
 
 export const KARO_MODELS = [
   { id: 'deepseek/deepseek-v4-flash-0731', label: 'DeepSeek V4 Flash ($0.13/M · ZDR)' },
+  { id: 'deepseek/deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash ($0.30/M · ZDR)' },
+  { id: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro ($1.32/M · ZDR)' },
   { id: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5 ($2/M · ZDR)' },
   { id: 'openai/gpt-5.6-sol', label: 'GPT-5.6 Sol · Cyber ($4/M · ZDR)' },
   { id: 'openai/gpt-5.3-codex', label: 'GPT-5.3 Codex ($1.75/M · ZDR)' },
@@ -37,6 +40,8 @@ export interface AgentRunResult {
   costUsd?: number;
   blockedReason?: string;
   ledgerValid: boolean;
+  steps: AgentStepTrace[];
+  findingsAdded: FindingItem[];
 }
 
 export interface KaroDesktopApi {
@@ -68,4 +73,6 @@ export interface KaroDesktopApi {
   onTerminalData: (cb: (payload: { jobId: string; chunk: string }) => void) => () => void;
   onBrowserEvent: (cb: (payload: { url: string; blocked?: string; audit?: HeaderAuditReport }) => void) => () => void;
   onJobsChanged: (cb: (jobs: JobItem[]) => void) => () => void;
+  onAgentStep: (cb: (step: AgentStepTrace) => void) => () => void;
+  onFindingsChanged: (cb: (findings: FindingItem[]) => void) => () => void;
 }

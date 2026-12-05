@@ -51,13 +51,26 @@ export const FindingItemSchema = z.object({
   severity: z.enum(['CRIT', 'HIGH', 'MED', 'LOW', 'INFO']),
   title: z.string(),
   target: z.string(),
+  description: z.string().optional(),
   pocCommand: z.string(),
   pocVerified: z.boolean(),
   worktreeBranch: z.string().optional(),
   diffSummary: z.string().optional(),
   testStatus: z.enum(['pending', 'passed', 'failed']).default('pending'),
+  createdAt: z.string().optional(),
 });
 export type FindingItem = z.infer<typeof FindingItemSchema>;
+
+export const AgentStepTraceSchema = z.object({
+  id: z.string(),
+  step: z.number().int().positive(),
+  tool: z.string(),
+  target: z.string(),
+  status: z.enum(['running', 'ok', 'blocked', 'error']),
+  summary: z.string(),
+  timestamp: z.string(),
+});
+export type AgentStepTrace = z.infer<typeof AgentStepTraceSchema>;
 
 export const ChatMessageSchema = z.object({
   id: z.string(),
@@ -65,6 +78,7 @@ export const ChatMessageSchema = z.object({
   content: z.string(),
   model: z.string().optional(),
   costUsd: z.number().optional(),
+  steps: z.array(AgentStepTraceSchema).optional(),
   createdAt: z.string(),
 });
 export type ChatMessage = z.infer<typeof ChatMessageSchema>;

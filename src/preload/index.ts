@@ -33,6 +33,16 @@ const api: KaroDesktopApi = {
     ipcRenderer.on('karo:jobs-changed', listener);
     return () => ipcRenderer.removeListener('karo:jobs-changed', listener);
   },
+  onAgentStep: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, step: Parameters<Parameters<KaroDesktopApi['onAgentStep']>[0]>[0]) => cb(step);
+    ipcRenderer.on('karo:agent-step', listener);
+    return () => ipcRenderer.removeListener('karo:agent-step', listener);
+  },
+  onFindingsChanged: (cb) => {
+    const listener = (_e: Electron.IpcRendererEvent, findings: Parameters<Parameters<KaroDesktopApi['onFindingsChanged']>[0]>[0]) => cb(findings);
+    ipcRenderer.on('karo:findings-changed', listener);
+    return () => ipcRenderer.removeListener('karo:findings-changed', listener);
+  },
 };
 
 contextBridge.exposeInMainWorld('karoApi', api);

@@ -159,6 +159,40 @@ export function tokenizeCommand(commandLine: string): { ok: true; tokens: string
   return { ok: true, tokens };
 }
 
+/** Canonicalizes a path and confirms it stays strictly inside rootDir (protects against ../ and symlink escapes). */
+export function checkDirectoryContainment(rootDir: string, candidatePath: string): ScopeDecision {
+  if (!candidatePath || candidatePath.includes('\0')) {
+    return { allowed: false, reason: 'Null byte or empty path rejected.' };
+  }
+  const resolvedRoot = fs.existsSync(rootDir) ? fs.realpathSync(rootDir) : path.resolve(rootDir);
+  const joined = path.isAbsolute(candidatePath)
+    ? path.resolve(candidatePath)
+    : path.resolve(resolvedRoot, candidatePath);
+
+  let canonicalTarget = joined;
+  if (fs.existsSync(joined)) {
+    canonicalTarget = fs.realpathSync(joined);
+  } else {
+    let probe = path.dirname(joined);
+    const tail: string[] = [path.basename(joined)];
+    while (!fs.existsSync(probe)) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      tail.unshift(path.basename(probe));
+      probe = parent;
+    }
+    const base = fs.existsSync(probe) ? fs.realpathSync(probe) : path.resolve(probe);
+    canonicalTarget = path.join(base, ...tail);
+  }
+
+  const rel = path.relative(resolvedRoot, canonicalTarget);
+  const inside = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  if (!inside) {
+    return { allowed: false, reason: `Path escapes root boundary: ${candidatePath}` };
+  }
+  return { allowed: true, reason: 'Within allowed directory boundary.', normalizedTarget: canonicalTarget };
+}
+
 export class ScopeEngine {
   constructor(private readonly config: ScopeConfig) {}
 
@@ -168,32 +202,7 @@ export class ScopeEngine {
 
   /** Canonicalizes a path and confirms it stays strictly inside repoRoot (protects against ../ and symlink escapes). */
   checkRepoPath(candidatePath: string): ScopeDecision {
-    if (!candidatePath || candidatePath.includes('\0')) {
-      return { allowed: false, reason: 'Null byte or empty path rejected.' };
-    }
-    const resolvedRoot = fs.existsSync(this.config.repoRoot)
-      ? fs.realpathSync(this.config.repoRoot)
-      : path.resolve(this.config.repoRoot);
-    const joined = path.isAbsolute(candidatePath)
-      ? path.resolve(candidatePath)
-      : path.resolve(resolvedRoot, candidatePath);
-
-    let canonicalTarget = joined;
-    if (fs.existsSync(joined)) {
-      canonicalTarget = fs.realpathSync(joined);
-    } else {
-      const parent = path.dirname(joined);
-      if (fs.existsSync(parent)) {
-        canonicalTarget = path.join(fs.realpathSync(parent), path.basename(joined));
-      }
-    }
-
-    const rel = path.relative(resolvedRoot, canonicalTarget);
-    const inside = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-    if (!inside) {
-      return { allowed: false, reason: `Path escapes repository root: ${candidatePath}` };
-    }
-    return { allowed: true, reason: 'Within repository root.', normalizedTarget: canonicalTarget };
+    return checkDirectoryContainment(this.config.repoRoot, candidatePath);
   }
 
   /** Evaluates a URL, hostname, or IP against deniedTargets -> SSRF rules -> allowedTargets. */

@@ -3,7 +3,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentRunRequest, BrowserBounds } from '@shared/ipc';
-import type { AccessMode, FindingItem, HeaderAuditReport, JobItem, WorkspaceFileEntry } from '@shared/schemas';
+import type { AccessMode, JobItem, HeaderAuditReport, WorkspaceFileEntry } from '@shared/schemas';
+import type { BrowserDriver } from '@core/agent/toolRegistry';
 import { analyzeSecurityHeaders } from '@core/browser/headerAudit';
 import { KaroRuntime } from '@core/karoRuntime';
 import { redactSecrets } from '@core/security/sanitizer';
@@ -74,11 +75,67 @@ function resolveInitialWorkspaceRoot(): string {
   return fallback;
 }
 const activeProcesses = new Map<string, ChildProcess>();
+const activeAborts = new Map<string, AbortController>();
 const jobs: JobItem[] = [];
-const findings: FindingItem[] = [];
 
 function emitJobs(): void {
   mainWindow?.webContents.send('karo:jobs-changed', [...jobs]);
+}
+
+function buildDesktopBrowserDriver(): BrowserDriver | undefined {
+  if (!targetBrowserView) return undefined;
+  const view = targetBrowserView;
+  return {
+    navigate: (url: string) =>
+      new Promise((resolve) => {
+        let settled = false;
+        const cleanup = () => {
+          view.webContents.removeListener('did-finish-load', onLoad);
+          view.webContents.removeListener('did-fail-load', onFail);
+          clearTimeout(timer);
+        };
+        const onLoad = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          const currentUrl = view.webContents.getURL() || url;
+          mainWindow?.webContents.send('karo:browser-event', { url: currentUrl, audit: lastBrowserAudit ?? undefined });
+          resolve({ ok: true, url: currentUrl, title: view.webContents.getTitle() });
+        };
+        const onFail = (_e: Electron.Event, code: number, desc: string) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({ ok: false, url, error: `Navigation failed (${code}): ${desc}` });
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({ ok: true, url: view.webContents.getURL() || url, title: view.webContents.getTitle() });
+        }, 8000);
+
+        view.webContents.once('did-finish-load', onLoad);
+        view.webContents.once('did-fail-load', onFail);
+        void view.webContents.loadURL(url);
+      }),
+    readDom: async () => {
+      const url = view.webContents.getURL();
+      if (!url || url === 'about:blank') return null;
+      try {
+        const snap = (await view.webContents.executeJavaScript(`(() => ({
+          url: location.href,
+          title: document.title || '',
+          text: (document.body?.innerText || '').slice(0, 4000),
+          formsCount: document.forms ? document.forms.length : 0,
+          links: Array.from(document.querySelectorAll('a[href]')).slice(0, 15).map((a) => a.getAttribute('href') || '').filter(Boolean)
+        }))()`)) as { url: string; title: string; text: string; formsCount: number; links: string[] };
+        return snap;
+      } catch {
+        return { url, title: view.webContents.getTitle(), text: '', formsCount: 0, links: [] };
+      }
+    },
+  };
 }
 
 function updateJobStatus(jobId: string, status: JobItem['status']): void {
@@ -232,6 +289,10 @@ function createWindow(): void {
         // Ignore cleanup errors
       }
     }
+    for (const ctrl of activeAborts.values()) {
+      ctrl.abort();
+    }
+    activeAborts.clear();
     activeProcesses.clear();
     targetBrowserView = null;
     mainWindow = null;
@@ -248,7 +309,7 @@ function registerIpc(): void {
       ledgerValid: verification.valid,
       ledgerCount: verification.count,
       modifiedFiles: runtime.getWorktrees().getModifiedFiles(),
-      findings: [...findings],
+      findings: runtime.getFindings(),
       jobs: [...jobs],
     };
   });
@@ -287,26 +348,46 @@ function registerIpc(): void {
 
   ipcMain.handle('karo:agent-run', async (_e, req: AgentRunRequest) => {
     const jobId = `ai-${Date.now()}`;
+    const controller = new AbortController();
+    activeAborts.set(jobId, controller);
     jobs.unshift({ id: jobId, label: `AI: ${req.prompt.slice(0, 42)}`, kind: 'ai', status: 'running', startedAt: new Date().toISOString() });
     emitJobs();
     try {
       const res = await runtime.runSecurityPrompt({
         ...req,
         apiKey: vault.getKey(),
+        browser: buildDesktopBrowserDriver(),
+        signal: controller.signal,
         untrustedContext: lastBrowserAudit
           ? { source: lastBrowserAudit.url, body: JSON.stringify(lastBrowserAudit) }
           : undefined,
+        onStep: (step) => {
+          mainWindow?.webContents.send('karo:agent-step', step);
+        },
       });
+      activeAborts.delete(jobId);
       updateJobStatus(jobId, 'done');
+      if (res.findingsAdded.length > 0) {
+        mainWindow?.webContents.send('karo:findings-changed', runtime.getFindings());
+      }
       const v = runtime.getLedger().verify();
-      return { reply: res.reply, costUsd: res.costUsd, ledgerValid: v.valid };
+      return {
+        reply: res.reply,
+        costUsd: res.costUsd,
+        ledgerValid: v.valid,
+        steps: res.steps,
+        findingsAdded: res.findingsAdded,
+      };
     } catch (err) {
-      updateJobStatus(jobId, 'failed');
+      activeAborts.delete(jobId);
+      updateJobStatus(jobId, controller.signal.aborted ? 'stopped' : 'failed');
       const v = runtime.getLedger().verify();
       return {
         reply: '',
         blockedReason: err instanceof Error ? err.message : String(err),
         ledgerValid: v.valid,
+        steps: [],
+        findingsAdded: [],
       };
     }
   });
@@ -364,6 +445,13 @@ function registerIpc(): void {
   });
 
   ipcMain.handle('karo:job-stop', (_e, jobId: string) => {
+    const abortCtrl = activeAborts.get(jobId);
+    if (abortCtrl) {
+      abortCtrl.abort();
+      activeAborts.delete(jobId);
+      updateJobStatus(jobId, 'stopped');
+      return { stopped: true };
+    }
     const proc = activeProcesses.get(jobId);
     if (proc) {
       proc.kill();

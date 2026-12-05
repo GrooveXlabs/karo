@@ -27,6 +27,7 @@ Usage:
   karo scope check <urlOrTarget> [--repo <dir>]
   karo headers <url> [--repo <dir>]
   karo ledger verify [--repo <dir>]
+  karo findings [--repo <dir>]
   karo worktree create <slug> [--repo <dir>]
   karo worktree diff <slug> [--repo <dir>]
   karo worktree discard <slug> [--repo <dir>]
@@ -105,6 +106,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'findings') {
+    console.log(JSON.stringify(rt.getFindings(), null, 2));
+    return;
+  }
+
   if (cmd === 'worktree') {
     const sub = argv[1];
     const slug = argv[2];
@@ -148,11 +154,20 @@ async function main(): Promise<void> {
     const accessMode = (getFlag(argv, '--mode') ?? 'workspace') as AccessMode;
     const model = getFlag(argv, '--model') ?? KARO_MODELS[0].id;
     const effort = (getFlag(argv, '--effort') ?? 'medium') as EffortLevel;
-    const result = await rt.runSecurityPrompt({ prompt, model, effort, accessMode });
+    const result = await rt.runSecurityPrompt({
+      prompt,
+      model,
+      effort,
+      accessMode,
+      onStep: (s) => {
+        if (s.status !== 'running') {
+          console.error(`[step ${s.step}] ${s.tool} (${s.status}) -> ${s.target}: ${s.summary}`);
+        }
+      },
+    });
     console.log(result.reply);
-    if (typeof result.costUsd === 'number') {
-      console.error(`\n[karo] model=${result.model} cost=$${result.costUsd.toFixed(6)}`);
-    }
+    const costLabel = typeof result.costUsd === 'number' ? ` cost=$${result.costUsd.toFixed(6)}` : '';
+    console.error(`\n[karo] model=${result.model} steps=${result.steps.length} findings=${result.findingsAdded.length}${costLabel}`);
     return;
   }
 

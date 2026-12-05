@@ -17,15 +17,17 @@ import { useEffect, useRef, useState } from 'react';
 import { KARO_MODELS } from '@shared/ipc';
 import type {
   AccessMode,
+  AgentStepTrace,
   ChatMessage,
   EffortLevel,
+  FindingItem,
   HeaderAuditReport,
   JobItem,
   ScopeConfig,
   WorkspaceFileEntry,
 } from '@shared/schemas';
 
-type WorkbenchTab = 'browser' | 'terminal' | 'diff' | 'jobs';
+type WorkbenchTab = 'browser' | 'terminal' | 'findings' | 'diff' | 'jobs';
 
 export default function App() {
   const [workspaceRoot, setWorkspaceRoot] = useState<string>('');
@@ -35,6 +37,8 @@ export default function App() {
   const [hasVaultKey, setHasVaultKey] = useState(false);
   const [ledgerStatus, setLedgerStatus] = useState<{ valid: boolean; count: number }>({ valid: true, count: 0 });
   const [jobs, setJobs] = useState<JobItem[]>([]);
+  const [findings, setFindings] = useState<FindingItem[]>([]);
+  const [liveSteps, setLiveSteps] = useState<AgentStepTrace[]>([]);
 
   const [accessMode, setAccessMode] = useState<AccessMode>('workspace');
   const [model, setModel] = useState<string>(KARO_MODELS[0].id);
@@ -86,6 +90,7 @@ export default function App() {
     setHasVaultKey(s.hasVaultKey);
     setLedgerStatus({ valid: s.ledgerValid, count: s.ledgerCount });
     setJobs(s.jobs);
+    setFindings(s.findings);
     setFiles(await window.karoApi.listFiles());
   }
 
@@ -104,10 +109,24 @@ export default function App() {
       }
     });
     const offJobs = window.karoApi.onJobsChanged((next) => setJobs(next));
+    const offFindings = window.karoApi.onFindingsChanged((next) => setFindings(next));
+    const offStep = window.karoApi.onAgentStep((step) => {
+      setLiveSteps((prev) => {
+        const idx = prev.findIndex((p) => p.id === step.id);
+        if (idx >= 0) {
+          const clone = [...prev];
+          clone[idx] = step;
+          return clone;
+        }
+        return [...prev, step];
+      });
+    });
     return () => {
       offTerm();
       offBrowser();
       offJobs();
+      offFindings();
+      offStep();
     };
   }, []);
 
@@ -175,6 +194,7 @@ export default function App() {
     const text = prompt.trim();
     if (!text || sending) return;
     setPrompt('');
+    setLiveSteps([]);
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
@@ -194,9 +214,11 @@ export default function App() {
           content: res.blockedReason ? `Blocked / Error: ${res.blockedReason}` : res.reply,
           model,
           costUsd: res.costUsd,
+          steps: res.steps,
           createdAt: new Date().toISOString(),
         },
       ]);
+      setLiveSteps([]);
       await refreshState();
     } finally {
       setSending(false);
@@ -377,9 +399,58 @@ export default function App() {
                     <span className="tabular-nums text-emerald-400">${m.costUsd.toFixed(5)}</span>
                   )}
                 </div>
+                {m.steps && m.steps.length > 0 && (
+                  <div className="mb-2 space-y-1 border-b border-white/[0.06] pb-2 font-mono text-[10px]">
+                    {m.steps.map((s) => (
+                      <div key={s.id} className="flex items-center justify-between gap-2 text-zinc-400">
+                        <span className="truncate">
+                          #{s.step} {s.tool} <span className="text-zinc-500">({s.target})</span>
+                        </span>
+                        <span
+                          className={
+                            s.status === 'ok'
+                              ? 'text-emerald-400'
+                              : s.status === 'blocked'
+                                ? 'text-amber-400'
+                                : 'text-red-400'
+                          }
+                        >
+                          {s.status.toUpperCase()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="whitespace-pre-wrap leading-relaxed text-zinc-100">{m.content}</div>
               </div>
             ))}
+            {sending && liveSteps.length > 0 && (
+              <div className="mr-4 rounded border border-blue-500/20 bg-[#0F0F12] p-3 font-mono text-[10px]">
+                <div className="mb-1.5 text-zinc-400">AUTONOMOUS LOOP RUNNING</div>
+                <div className="space-y-1">
+                  {liveSteps.map((s) => (
+                    <div key={s.id} className="flex items-center justify-between gap-2 text-zinc-300">
+                      <span className="truncate">
+                        #{s.step} {s.tool} · {s.summary}
+                      </span>
+                      <span
+                        className={
+                          s.status === 'running'
+                            ? 'text-blue-400'
+                            : s.status === 'ok'
+                              ? 'text-emerald-400'
+                              : s.status === 'blocked'
+                                ? 'text-amber-400'
+                                : 'text-red-400'
+                        }
+                      >
+                        {s.status.toUpperCase()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 3-Pill Prompt Bar */}
@@ -455,6 +526,7 @@ export default function App() {
               [
                 { id: 'browser', label: 'Browser', icon: Globe },
                 { id: 'terminal', label: 'Terminal', icon: TerminalIcon },
+                { id: 'findings', label: `Findings (${findings.length})`, icon: ShieldAlert },
                 { id: 'diff', label: 'Proof & Diff', icon: GitBranch },
                 { id: 'jobs', label: `Jobs (${activeJobCount})`, icon: Activity },
               ] as const
@@ -555,6 +627,56 @@ export default function App() {
               </button>
             </div>
             <div ref={termMountRef} className="min-h-0 flex-1 bg-[#08080A] p-2" />
+          </div>
+
+          {/* Findings Tab */}
+          <div className={`flex flex-1 flex-col overflow-y-auto p-3 ${activeTab === 'findings' ? 'flex' : 'hidden'}`}>
+            {findings.length === 0 ? (
+              <div className="font-mono text-[11px] text-zinc-500">
+                No verified findings recorded yet. Ask the agent to audit your repo or authorized targets.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {findings.map((f) => (
+                  <div key={f.id} className="rounded border border-white/[0.08] bg-[#0F0F12] p-3 font-mono text-[11px]">
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="font-semibold text-white">{f.title}</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] ${
+                          f.severity === 'CRIT' || f.severity === 'HIGH'
+                            ? 'bg-red-950/60 text-red-300'
+                            : f.severity === 'MED'
+                              ? 'bg-amber-950/60 text-amber-300'
+                              : 'bg-zinc-800 text-zinc-300'
+                        }`}
+                      >
+                        {f.severity}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      Target: {f.target} · PoC: {f.pocVerified ? 'Verified' : 'Unverified'}
+                    </div>
+                    {f.description && <p className="mt-1.5 font-sans text-xs text-zinc-300">{f.description}</p>}
+                    <pre className="mt-2 overflow-x-auto rounded bg-[#08080A] p-2 text-[10px] text-zinc-300">{f.pocCommand}</pre>
+                    {f.worktreeBranch && (
+                      <div className="mt-2 flex items-center justify-between text-[10px] text-emerald-400">
+                        <span>Worktree: {f.worktreeBranch}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWorktreeSlug(f.worktreeBranch!.replace(/^karo\/fix-/, ''));
+                            setActiveTab('diff');
+                          }}
+                          className="rounded border border-white/[0.08] px-2 py-0.5 text-zinc-200 hover:border-white/20"
+                        >
+                          Inspect Diff
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Proof & Diff Tab */}

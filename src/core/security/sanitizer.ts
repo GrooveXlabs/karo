@@ -5,6 +5,7 @@ const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> =
   { pattern: /\bAKIA[0-9A-Z]{16}\b/g, replacement: '[REDACTED_AWS_KEY]' },
   { pattern: /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, replacement: '$1[REDACTED_TOKEN]' },
   { pattern: /((?:authorization|cookie|set-cookie|x-api-key)\s*[:=]\s*)([^\r\n;]+)/gi, replacement: '$1[REDACTED]' },
+  { pattern: /([#?&](?:token|key|secret|session|auth|code|sig|password|jwt|bearer|credential)=)[^&\s"'<>#]+/gi, replacement: '$1[REDACTED]' },
   { pattern: /(https?:\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi, replacement: '$1[REDACTED]$3' },
 ];
 
@@ -15,6 +16,25 @@ export function redactSecrets(input: string): string {
     result = result.replace(pattern, replacement);
   }
   return result;
+}
+
+const SENSITIVE_QUERY_KEY_RE = /(?:token|key|secret|session|auth|code|sig|password|jwt|bearer|credential)/i;
+
+/** Strips embedded credentials and masks sensitive query parameter values before logging URLs. */
+export function redactUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username) parsed.username = '[REDACTED]';
+    if (parsed.password) parsed.password = '[REDACTED]';
+    for (const k of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_QUERY_KEY_RE.test(k)) {
+        parsed.searchParams.set(k, '[REDACTED]');
+      }
+    }
+    return redactSecrets(parsed.toString());
+  } catch {
+    return redactSecrets(rawUrl);
+  }
 }
 
 /**

@@ -3,6 +3,49 @@ import { z } from 'zod';
 export const AccessModeSchema = z.enum(['read-only', 'workspace', 'full']);
 export type AccessMode = z.infer<typeof AccessModeSchema>;
 
+export const BrowserCapabilitySchema = z.enum(['read-only', 'interactive']);
+export type BrowserCapability = z.infer<typeof BrowserCapabilitySchema>;
+
+export const ScreenshotEgressSchema = z.enum(['deny', 'local-vision', 'cloud-opt-in']);
+export type ScreenshotEgress = z.infer<typeof ScreenshotEgressSchema>;
+
+export const RiskClassSchema = z.enum(['read', 'submit', 'destructive', 'credential', 'egress']);
+export type RiskClass = z.infer<typeof RiskClassSchema>;
+
+export const BrowserActionClassSchema = z.enum(['navigate', 'click', 'type', 'submit', 'screenshot']);
+export type BrowserActionClass = z.infer<typeof BrowserActionClassSchema>;
+
+export const ApprovalPromptSchema = z.object({
+  id: z.string(),
+  origin: z.string(),
+  actionClass: BrowserActionClassSchema,
+  riskClass: RiskClassSchema,
+  summary: z.string(),
+  selector: z.string().optional(),
+  frameOrigin: z.string().optional(),
+  fieldMeta: z
+    .object({
+      tag: z.string(),
+      type: z.string().optional(),
+      autocomplete: z.string().optional(),
+      visible: z.boolean(),
+      frameOrigin: z.string().optional(),
+      note: z.string().optional(),
+    })
+    .optional(),
+  allowGrantOption: z.boolean(),
+  createdAt: z.string(),
+});
+export type ApprovalPrompt = z.infer<typeof ApprovalPromptSchema>;
+
+export const ApprovalDecisionSchema = z.object({
+  requestId: z.string(),
+  approved: z.boolean(),
+  grantTtlMinutes: z.number().int().min(1).max(15).optional(),
+  grantMaxUses: z.number().int().min(1).max(20).optional(),
+});
+export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
+
 export const EffortLevelSchema = z.enum(['low', 'medium', 'high']);
 export type EffortLevel = z.infer<typeof EffortLevelSchema>;
 
@@ -13,6 +56,8 @@ export const ScopeConfigSchema = z.object({
   allowedTargets: z.array(z.string().min(1)).default([]),
   deniedTargets: z.array(z.string().min(1)).default([]),
   allowPrivateNetwork: z.boolean().default(false),
+  browserCapability: BrowserCapabilitySchema.default('read-only'),
+  screenshotEgress: ScreenshotEgressSchema.default('deny'),
   createdAt: z.string(),
 });
 export type ScopeConfig = z.infer<typeof ScopeConfigSchema>;

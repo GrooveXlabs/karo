@@ -14,16 +14,20 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { KARO_MODELS } from '@shared/ipc';
+import { KARO_MODELS, type BrowserPolicyState } from '@shared/ipc';
 import type {
   AccessMode,
   AgentStepTrace,
+  ApprovalDecision,
+  ApprovalPrompt,
+  BrowserCapability,
   ChatMessage,
   EffortLevel,
   FindingItem,
   HeaderAuditReport,
   JobItem,
   ScopeConfig,
+  ScreenshotEgress,
   WorkspaceFileEntry,
 } from '@shared/schemas';
 
@@ -72,13 +76,19 @@ export default function App() {
   const [worktreeSlug, setWorktreeSlug] = useState('security-fix-01');
   const [worktreeDiff, setWorktreeDiff] = useState<string>('');
 
-  // Modals
+  // Modals & Policy
   const [showScopeModal, setShowScopeModal] = useState(false);
   const [scopeAllowedInput, setScopeAllowedInput] = useState('');
   const [scopeDeniedInput, setScopeDeniedInput] = useState('');
   const [scopePrivateNet, setScopePrivateNet] = useState(false);
+  const [scopeCapability, setScopeCapability] = useState<BrowserCapability>('read-only');
+  const [scopeEgress, setScopeEgress] = useState<ScreenshotEgress>('deny');
+  const [browserPolicy, setBrowserPolicy] = useState<BrowserPolicyState | null>(null);
+  const [approvalQueue, setApprovalQueue] = useState<ApprovalPrompt[]>([]);
   const [showVaultModal, setShowVaultModal] = useState(false);
   const [vaultKeyInput, setVaultKeyInput] = useState('');
+  const [secretRefNameInput, setSecretRefNameInput] = useState('');
+  const [secretRefValueInput, setSecretRefValueInput] = useState('');
 
   async function refreshState() {
     const s = await window.karoApi.getState();
@@ -87,6 +97,9 @@ export default function App() {
     setScopeAllowedInput(s.scope.allowedTargets.join(', '));
     setScopeDeniedInput(s.scope.deniedTargets.join(', '));
     setScopePrivateNet(s.scope.allowPrivateNetwork);
+    setScopeCapability(s.scope.browserCapability ?? 'read-only');
+    setScopeEgress(s.scope.screenshotEgress ?? 'deny');
+    setBrowserPolicy(s.browserPolicy);
     setHasVaultKey(s.hasVaultKey);
     setLedgerStatus({ valid: s.ledgerValid, count: s.ledgerCount });
     setJobs(s.jobs);
@@ -110,6 +123,21 @@ export default function App() {
     });
     const offJobs = window.karoApi.onJobsChanged((next) => setJobs(next));
     const offFindings = window.karoApi.onFindingsChanged((next) => setFindings(next));
+    const offPolicy = window.karoApi.onPolicyChanged((p) => setBrowserPolicy(p));
+    const offApproval = window.karoApi.onApprovalRequest((req) => setApprovalQueue((q) => [...q, req]));
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setApprovalQueue((q) => {
+          const head = q[0];
+          if (head) {
+            void window.karoApi.respondApproval({ requestId: head.id, approved: false });
+            return q.slice(1);
+          }
+          return q;
+        });
+      }
+    };
+    window.addEventListener('keydown', onEscape);
     const offStep = window.karoApi.onAgentStep((step) => {
       setLiveSteps((prev) => {
         const idx = prev.findIndex((p) => p.id === step.id);
@@ -122,10 +150,13 @@ export default function App() {
       });
     });
     return () => {
+      window.removeEventListener('keydown', onEscape);
       offTerm();
       offBrowser();
       offJobs();
       offFindings();
+      offPolicy();
+      offApproval();
       offStep();
     };
   }, []);
@@ -156,11 +187,13 @@ export default function App() {
     };
   }, []);
 
+  const activeApproval = approvalQueue[0] ?? null;
+
   // Sync Electron WebContentsView bounds with Browser mount div
   useEffect(() => {
     const syncBounds = () => {
       const el = browserMountRef.current;
-      const shouldShow = activeTab === 'browser' && !showScopeModal && !showVaultModal && Boolean(el);
+      const shouldShow = activeTab === 'browser' && !showScopeModal && !showVaultModal && !activeApproval && Boolean(el);
       if (!shouldShow || !el) {
         void window.karoApi.setBrowserBounds({ x: 0, y: 0, width: 0, height: 0, visible: false });
         return;
@@ -183,7 +216,7 @@ export default function App() {
       window.removeEventListener('resize', syncBounds);
       ro?.disconnect();
     };
-  }, [activeTab, showFiles, showScopeModal, showVaultModal, headerAudit, browserNotice]);
+  }, [activeTab, showFiles, showScopeModal, showVaultModal, activeApproval, headerAudit, browserNotice]);
 
   async function handlePickWorkspace() {
     const picked = await window.karoApi.selectWorkspace();
@@ -255,8 +288,32 @@ export default function App() {
       allowedTargets: parseList(scopeAllowedInput),
       deniedTargets: parseList(scopeDeniedInput),
       allowPrivateNetwork: scopePrivateNet,
+      browserCapability: scopeCapability,
+      screenshotEgress: scopeEgress,
     });
     setShowScopeModal(false);
+    await refreshState();
+  }
+
+  async function handleApprovalDecision(approved: boolean, withGrant = false) {
+    if (!activeApproval) return;
+    const decision: ApprovalDecision = {
+      requestId: activeApproval.id,
+      approved,
+      ...(approved && withGrant && activeApproval.allowGrantOption
+        ? { grantTtlMinutes: 10, grantMaxUses: 5 }
+        : {}),
+    };
+    setApprovalQueue((q) => q.slice(1));
+    await window.karoApi.respondApproval(decision);
+    await refreshState();
+  }
+
+  async function handleAddSecretRef() {
+    if (!secretRefNameInput.trim() || !secretRefValueInput) return;
+    await window.karoApi.setSecretRef(secretRefNameInput.trim(), secretRefValueInput);
+    setSecretRefNameInput('');
+    setSecretRefValueInput('');
     await refreshState();
   }
 
@@ -747,6 +804,8 @@ export default function App() {
             Audit Ledger: {ledgerStatus.valid ? `VERIFIED (${ledgerStatus.count} entries)` : 'TAMPER DETECTED'}
           </span>
           <span>Mode: {accessMode}</span>
+          <span>Browser: {browserPolicy?.browserCapability ?? scope?.browserCapability ?? 'read-only'}</span>
+          <span>Egress: {browserPolicy?.screenshotEgress ?? scope?.screenshotEgress ?? 'deny'}</span>
         </div>
         <span>Zero-Markup Engine · AIRouter / Ollama</span>
       </footer>
@@ -772,7 +831,7 @@ export default function App() {
               placeholder="prod.example.com, db.staging.example.com"
               className="mb-3 w-full rounded border border-white/[0.08] bg-[#08080A] px-2.5 py-1.5 font-mono text-xs text-white"
             />
-            <label className="mb-4 flex items-center gap-2 font-mono text-[11px] text-zinc-300">
+            <label className="mb-3 flex items-center gap-2 font-mono text-[11px] text-zinc-300">
               <input
                 type="checkbox"
                 checked={scopePrivateNet}
@@ -780,6 +839,61 @@ export default function App() {
               />
               Allow private/loopback network targets (e.g., localhost testing)
             </label>
+
+            <div className="mb-3 grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block font-mono text-[11px] text-zinc-400">Browser Capability</label>
+                <select
+                  aria-label="Browser Capability"
+                  value={scopeCapability}
+                  onChange={(e) => setScopeCapability(e.target.value as BrowserCapability)}
+                  className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1.5 font-mono text-[11px] text-white"
+                >
+                  <option value="read-only">read-only (default)</option>
+                  <option value="interactive">interactive (gated)</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block font-mono text-[11px] text-zinc-400">Screenshot Egress</label>
+                <select
+                  aria-label="Screenshot Egress"
+                  value={scopeEgress}
+                  onChange={(e) => setScopeEgress(e.target.value as ScreenshotEgress)}
+                  className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1.5 font-mono text-[11px] text-white"
+                >
+                  <option value="deny">deny (UI handle only)</option>
+                  <option value="local-vision">local-vision (Ollama)</option>
+                  <option value="cloud-opt-in">cloud-opt-in (session)</option>
+                </select>
+              </div>
+            </div>
+
+            {scopeEgress === 'cloud-opt-in' && (
+              <div className="mb-3 rounded border border-amber-500/30 bg-amber-950/20 p-2 font-mono text-[10px] text-amber-200">
+                <div>Warning: page pixels leave this machine when confirmed for a cloud vision model.</div>
+                <button
+                  type="button"
+                  onClick={() => void window.karoApi.confirmCloudEgress(!(browserPolicy?.cloudEgressOptedIn ?? false))}
+                  className="mt-1.5 rounded border border-amber-400/40 px-2 py-0.5 text-[10px] text-amber-100 hover:bg-amber-900/30"
+                >
+                  {browserPolicy?.cloudEgressOptedIn ? 'Revoke Session Cloud Opt-In' : 'Confirm Cloud Egress for Session'}
+                </button>
+              </div>
+            )}
+
+            {(browserPolicy?.activeGrants.length ?? 0) > 0 && (
+              <div className="mb-3 flex items-center justify-between rounded border border-white/[0.08] bg-[#08080A] px-2.5 py-1.5 font-mono text-[10px] text-zinc-300">
+                <span>Active origin grants: {browserPolicy?.activeGrants.length}</span>
+                <button
+                  type="button"
+                  onClick={() => void window.karoApi.revokeApprovalGrants().then(() => refreshState())}
+                  className="text-red-300 hover:text-red-200"
+                >
+                  Revoke All
+                </button>
+              </div>
+            )}
+
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setShowScopeModal(false)} className="rounded border border-white/[0.08] px-3 py-1 text-zinc-300">
                 Cancel
@@ -805,8 +919,51 @@ export default function App() {
               value={vaultKeyInput}
               onChange={(e) => setVaultKeyInput(e.target.value)}
               placeholder="sk-air-v1-..."
-              className="mb-4 w-full rounded border border-white/[0.08] bg-[#08080A] px-2.5 py-1.5 font-mono text-xs text-white"
+              className="mb-3 w-full rounded border border-white/[0.08] bg-[#08080A] px-2.5 py-1.5 font-mono text-xs text-white"
             />
+            <div className="mb-4 border-t border-white/[0.08] pt-3">
+              <div className="mb-1.5 font-mono text-[11px] font-semibold text-zinc-200">
+                Browser SecretRefs (never exposed to model)
+              </div>
+              <div className="mb-2 flex gap-1.5">
+                <input
+                  value={secretRefNameInput}
+                  onChange={(e) => setSecretRefNameInput(e.target.value)}
+                  placeholder="staging-pass"
+                  className="w-32 rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[11px] text-white"
+                />
+                <input
+                  type="password"
+                  value={secretRefValueInput}
+                  onChange={(e) => setSecretRefValueInput(e.target.value)}
+                  placeholder="secret value"
+                  className="flex-1 rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[11px] text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleAddSecretRef()}
+                  className="rounded border border-white/[0.08] bg-[#141418] px-2 py-1 font-mono text-[11px] text-zinc-200"
+                >
+                  Add
+                </button>
+              </div>
+              {(browserPolicy?.secretRefs.length ?? 0) > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {browserPolicy?.secretRefs.map((ref) => (
+                    <span key={ref} className="inline-flex items-center gap-1 rounded border border-white/[0.08] bg-[#08080A] px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+                      {ref}
+                      <button
+                        type="button"
+                        onClick={() => void window.karoApi.clearSecretRef(ref).then(() => refreshState())}
+                        className="text-zinc-500 hover:text-red-300"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="flex justify-between">
               <button
                 type="button"
@@ -827,6 +984,66 @@ export default function App() {
                   Store Encrypted
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Interactive Approval Prompt (#5) */}
+      {activeApproval && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          onClick={() => void handleApprovalDecision(false)}
+        >
+          <div
+            className="w-full max-w-md rounded border border-white/[0.14] bg-[#0F0F12] p-4 font-mono"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold text-white">Action Approval Required</span>
+              <span className="rounded bg-amber-950/60 px-1.5 py-0.5 text-[10px] uppercase text-amber-300">
+                RISK: {activeApproval.riskClass}
+              </span>
+            </div>
+            <div className="mb-2 text-[11px] text-zinc-300">{activeApproval.summary}</div>
+            <div className="mb-3 space-y-1 rounded border border-white/[0.08] bg-[#08080A] p-2 text-[10px] text-zinc-400">
+              <div>Origin: {activeApproval.origin}</div>
+              <div>Action: {activeApproval.actionClass}</div>
+              {activeApproval.frameOrigin && <div>Frame Origin: {activeApproval.frameOrigin}</div>}
+              {activeApproval.selector && <div>Selector: {activeApproval.selector}</div>}
+              {activeApproval.fieldMeta && (
+                <div>
+                  Field: &lt;{activeApproval.fieldMeta.tag}&gt;
+                  {activeApproval.fieldMeta.type ? ` type=${activeApproval.fieldMeta.type}` : ''}
+                  {activeApproval.fieldMeta.autocomplete ? ` autocomplete=${activeApproval.fieldMeta.autocomplete}` : ''}
+                  {` visible=${String(activeApproval.fieldMeta.visible)}`}
+                </div>
+              )}
+              {activeApproval.fieldMeta?.note && <div className="text-amber-300">{activeApproval.fieldMeta.note}</div>}
+            </div>
+            <div className="flex flex-wrap justify-end gap-2 text-[11px]">
+              <button
+                type="button"
+                onClick={() => void handleApprovalDecision(false)}
+                className="rounded border border-red-500/40 bg-red-950/30 px-3 py-1 text-red-200"
+              >
+                Deny
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleApprovalDecision(true, false)}
+                className="rounded border border-white/[0.12] bg-[#141418] px-3 py-1 text-white"
+              >
+                Approve Once
+              </button>
+              {activeApproval.allowGrantOption && (
+                <button
+                  type="button"
+                  onClick={() => void handleApprovalDecision(true, true)}
+                  className="rounded bg-blue-600 px-3 py-1 text-white hover:bg-blue-500"
+                >
+                  Grant (10m · 5 uses)
+                </button>
+              )}
             </div>
           </div>
         </div>

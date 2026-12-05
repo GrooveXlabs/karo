@@ -53,6 +53,15 @@ const SAFE_READ_COMMANDS = new Set([
   'pwd',
 ]);
 
+const HARD_BLOCKED_METADATA_HOSTS = new Set([
+  '169.254.169.254',
+  '169.254.170.2',
+  '100.100.100.200',
+  'fd00:ec2::254',
+  'metadata.google.internal',
+  'metadata.goog',
+]);
+
 function ipv4ToInt(ip: string): number | null {
   if (net.isIPv4(ip) === false) return null;
   const parts = ip.split('.').map(Number);
@@ -60,8 +69,28 @@ function ipv4ToInt(ip: string): number | null {
   return (((parts[0]! << 24) >>> 0) + (parts[1]! << 16) + (parts[2]! << 8) + parts[3]!) >>> 0;
 }
 
+/** Strips brackets/zone IDs and converts IPv4-mapped IPv6 (e.g. ::ffff:169.254.169.254 or ::ffff:a9fe:a9fe) to dotted IPv4. */
+export function normalizeIpOrHost(host: string): string {
+  const withoutZone = host.replace(/^\[|\]$/g, '').split('%')[0]!.replace(/\.$/, '').toLowerCase();
+  const mappedDotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(withoutZone);
+  if (mappedDotted?.[1]) return mappedDotted[1];
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(withoutZone);
+  if (mappedHex?.[1] && mappedHex[2]) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  return withoutZone;
+}
+
+export function isCloudMetadataTarget(host: string): boolean {
+  const clean = normalizeIpOrHost(host);
+  return HARD_BLOCKED_METADATA_HOSTS.has(clean);
+}
+
 export function isPrivateOrLoopbackIp(host: string): boolean {
-  const clean = host.replace(/^\[|\]$/g, '').toLowerCase();
+  const clean = normalizeIpOrHost(host);
+  if (isCloudMetadataTarget(clean)) return true;
   if (clean === 'localhost' || clean === '::1' || clean === '::') return true;
   if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
   const int = ipv4ToInt(clean);
@@ -77,15 +106,28 @@ export function isPrivateOrLoopbackIp(host: string): boolean {
 }
 
 function matchCidr(ip: string, cidr: string): boolean {
-  const [netStr, prefixStr] = cidr.split('/');
-  if (!netStr || !prefixStr) return false;
-  const prefix = Number(prefixStr);
-  if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) return false;
-  const ipInt = ipv4ToInt(ip);
-  const netInt = ipv4ToInt(netStr);
-  if (ipInt === null || netInt === null) return false;
-  const mask = prefix === 0 ? 0 : (~((1 << (32 - prefix)) - 1)) >>> 0;
-  return (ipInt & mask) === (netInt & mask);
+  const cleanIp = normalizeIpOrHost(ip);
+  const ipVersion = net.isIP(cleanIp);
+  if (ipVersion === 0) return false;
+
+  const slash = cidr.lastIndexOf('/');
+  if (slash <= 0) return false;
+  const netAddr = normalizeIpOrHost(cidr.slice(0, slash));
+  const netVersion = net.isIP(netAddr);
+  if (netVersion === 0) return false;
+
+  const prefix = Number(cidr.slice(slash + 1));
+  if (!Number.isInteger(prefix)) return false;
+  if (netVersion === 4 && (prefix < 0 || prefix > 32)) return false;
+  if (netVersion === 6 && (prefix < 0 || prefix > 128)) return false;
+
+  try {
+    const list = new net.BlockList();
+    list.addSubnet(netAddr, prefix, netVersion === 6 ? 'ipv6' : 'ipv4');
+    return list.check(cleanIp, ipVersion === 6 ? 'ipv6' : 'ipv4');
+  } catch {
+    return false;
+  }
 }
 
 function extractHost(targetOrUrl: string): { host: string; scheme?: string } | null {
@@ -106,9 +148,10 @@ function extractHost(targetOrUrl: string): { host: string; scheme?: string } | n
   return withoutPort ? { host: withoutPort } : null;
 }
 
-const CIDR_RE = /^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/;
+const CIDR_RE = /^[^\s/]+\/\d{1,3}$/;
 
-function matchRule(host: string, rawRule: string): boolean {
+/** Matches a host or IP against an exact, wildcard, or IPv4/IPv6 CIDR scope rule. */
+export function matchesTargetRule(host: string, rawRule: string): boolean {
   const rule = rawRule.trim().toLowerCase();
   if (!rule) return false;
   if (CIDR_RE.test(rule)) {
@@ -119,7 +162,7 @@ function matchRule(host: string, rawRule: string): boolean {
     const suffix = ruleHost.slice(2);
     return host.endsWith(`.${suffix}`) && host.length > suffix.length + 1;
   }
-  return host === ruleHost;
+  return normalizeIpOrHost(host) === normalizeIpOrHost(ruleHost);
 }
 
 /** Tokenizes a single shell-free command line; rejects unbalanced quotes or command chaining. */
@@ -215,15 +258,23 @@ export class ScopeEngine {
       return { allowed: false, reason: `Blocked non-HTTP(S) scheme: ${parsed.scheme}` };
     }
 
-    const host = parsed.host;
+    const host = normalizeIpOrHost(parsed.host);
+
+    if (isCloudMetadataTarget(host)) {
+      return {
+        allowed: false,
+        reason: `Hard-blocked cloud metadata target (${host}).`,
+        normalizedTarget: host,
+      };
+    }
 
     for (const denied of this.config.deniedTargets) {
-      if (matchRule(host, denied)) {
+      if (matchesTargetRule(host, denied)) {
         return { allowed: false, reason: `Matched explicit deny rule (${denied}).`, normalizedTarget: host };
       }
     }
 
-    const explicitlyAllowed = this.config.allowedTargets.some((rule) => matchRule(host, rule));
+    const explicitlyAllowed = this.config.allowedTargets.some((rule) => matchesTargetRule(host, rule));
     if (isPrivateOrLoopbackIp(host) && !this.config.allowPrivateNetwork && !explicitlyAllowed) {
       return {
         allowed: false,

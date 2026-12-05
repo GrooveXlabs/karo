@@ -1,13 +1,25 @@
-import { app, BrowserWindow, dialog, ipcMain, session, WebContentsView } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, session, WebContentsView, type IpcMainInvokeEvent, type WebFrameMain } from 'electron';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentRunRequest, BrowserBounds } from '@shared/ipc';
-import type { AccessMode, JobItem, HeaderAuditReport, WorkspaceFileEntry } from '@shared/schemas';
+import { fileURLToPath } from 'node:url';
+import type { AgentRunRequest, BrowserBounds, BrowserPolicyState } from '@shared/ipc';
+import {
+  ApprovalDecisionSchema,
+  type AccessMode,
+  type HeaderAuditReport,
+  type JobItem,
+  type WorkspaceFileEntry,
+} from '@shared/schemas';
 import type { BrowserDriver } from '@core/agent/toolRegistry';
+import { DOM_MASK_COLLECT_SCRIPT, hasClosedShadowRoot } from '@core/browser/domMasker';
+import { selectExecutionFrame } from '@core/browser/frameResolver';
 import { analyzeSecurityHeaders } from '@core/browser/headerAudit';
+import { hideFieldsForCapture, type CdpDomNode } from '@core/browser/maskTargets';
+import { validateNavigationHop, type DnsLookupFn } from '@core/browser/navigationGuard';
+import { MAX_SCREENSHOT_BYTES } from '@core/browser/screenshotPolicy';
 import { KaroRuntime } from '@core/karoRuntime';
-import { redactSecrets } from '@core/security/sanitizer';
+import { redactSecrets, redactUrl } from '@core/security/sanitizer';
 import { KeyVault } from './keyVault';
 
 let mainWindow: BrowserWindow | null = null;
@@ -82,6 +94,76 @@ function emitJobs(): void {
   mainWindow?.webContents.send('karo:jobs-changed', [...jobs]);
 }
 
+function getBrowserPolicyState(): BrowserPolicyState {
+  const scope = runtime.getScope();
+  return {
+    browserCapability: scope.browserCapability,
+    screenshotEgress: scope.screenshotEgress,
+    cloudEgressOptedIn: runtime.isCloudEgressOptedIn(),
+    secretRefs: vault.listSecretRefs(),
+    activeGrants: runtime.getApprovalGate().listActiveGrants(),
+  };
+}
+
+function emitPolicyChanged(): void {
+  mainWindow?.webContents.send('karo:policy-changed', getBrowserPolicyState());
+}
+
+function bindApprovalResponder(): void {
+  runtime.getApprovalGate().setResponder(
+    runtime.getApprovalGate().createIpcResponder((prompt) => {
+      mainWindow?.webContents.send('karo:approval-request', prompt);
+    })
+  );
+}
+
+function getSessionDnsLookup(): DnsLookupFn {
+  const targetSession = session.fromPartition('karo-target');
+  return async (hostname: string) => {
+    const resolved = await targetSession.resolveHost(hostname);
+    return resolved.endpoints.map((ep) => ({ address: ep.address }));
+  };
+}
+
+function resolveExecutionFrame(view: WebContentsView, frameUrl?: string): WebFrameMain | null {
+  const mainFrame = view.webContents.mainFrame;
+  return selectExecutionFrame(mainFrame, Array.from(mainFrame.framesInSubtree), frameUrl);
+}
+
+/**
+ * The preload bridge must only ever run in Karo's own renderer. In dev this is the exact
+ * Vite origin; in production it is the packaged renderer/index.html file, with query/hash
+ * ignored. Everything else (remote pages, dropped local files, about:blank) is denied.
+ */
+function isTrustedMainWindowUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+
+  const devUrl = process.env.ELECTRON_RENDERER_URL;
+  if (devUrl) {
+    try {
+      const dev = new URL(devUrl);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === dev.origin;
+    } catch {
+      return false;
+    }
+  }
+
+  if (parsed.protocol !== 'file:' || parsed.username || parsed.password) return false;
+  try {
+    const clean = new URL(parsed.href);
+    clean.search = '';
+    clean.hash = '';
+    return path.resolve(fileURLToPath(clean)) === path.resolve(__dirname, '../renderer/index.html');
+  } catch {
+    return false;
+  }
+}
+
 function buildDesktopBrowserDriver(): BrowserDriver | undefined {
   if (!targetBrowserView) return undefined;
   const view = targetBrowserView;
@@ -99,7 +181,7 @@ function buildDesktopBrowserDriver(): BrowserDriver | undefined {
           settled = true;
           cleanup();
           const currentUrl = view.webContents.getURL() || url;
-          mainWindow?.webContents.send('karo:browser-event', { url: currentUrl, audit: lastBrowserAudit ?? undefined });
+          mainWindow?.webContents.send('karo:browser-event', { url: redactUrl(currentUrl), audit: lastBrowserAudit ?? undefined });
           resolve({ ok: true, url: currentUrl, title: view.webContents.getTitle() });
         };
         const onFail = (_e: Electron.Event, code: number, desc: string) => {
@@ -119,20 +201,241 @@ function buildDesktopBrowserDriver(): BrowserDriver | undefined {
         view.webContents.once('did-fail-load', onFail);
         void view.webContents.loadURL(url);
       }),
+    getCurrentUrl: async () => view.webContents.getURL() || null,
     readDom: async () => {
       const url = view.webContents.getURL();
       if (!url || url === 'about:blank') return null;
       try {
-        const snap = (await view.webContents.executeJavaScript(`(() => ({
-          url: location.href,
-          title: document.title || '',
-          text: (document.body?.innerText || '').slice(0, 4000),
-          formsCount: document.forms ? document.forms.length : 0,
-          links: Array.from(document.querySelectorAll('a[href]')).slice(0, 15).map((a) => a.getAttribute('href') || '').filter(Boolean)
-        }))()`)) as { url: string; title: string; text: string; formsCount: number; links: string[] };
+        const snap = (await view.webContents.executeJavaScript(DOM_MASK_COLLECT_SCRIPT)) as {
+          url: string;
+          title: string;
+          text: string;
+          formsCount: number;
+          links: string[];
+          maskedInputs: Array<{ name?: string; type: string; autocomplete?: string; hasValue: boolean; maskedValue: string }>;
+        };
         return snap;
       } catch {
-        return { url, title: view.webContents.getTitle(), text: '', formsCount: 0, links: [] };
+        return { url, title: view.webContents.getTitle(), text: '', formsCount: 0, links: [], maskedInputs: [] };
+      }
+    },
+    inspectTarget: async (selector: string, frameUrl?: string) => {
+      const currentUrl = view.webContents.getURL() || 'about:blank';
+      const targetFrame = resolveExecutionFrame(view, frameUrl);
+      if (!targetFrame) {
+        return { found: false, currentUrl, isFormSubmit: false, isDestructive: false, label: '' };
+      }
+      const selLiteral = JSON.stringify(selector);
+      try {
+        const res = (await targetFrame.executeJavaScript(`(() => {
+          const el = document.querySelector(${selLiteral});
+          if (!el) return { found: false, isFormSubmit: false, isDestructive: false, label: '' };
+          const tag = el.tagName.toLowerCase();
+          const type = (el.getAttribute('type') || '').toLowerCase();
+          const autocomplete = el.getAttribute('autocomplete') || undefined;
+          const rect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          const visible = rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+          const txt = (el.textContent || el.getAttribute('aria-label') || el.getAttribute('value') || '').trim().slice(0, 80);
+          const insideForm = Boolean(el.closest('form'));
+          const isFormSubmit = tag === 'form' || type === 'submit' || (insideForm && tag === 'button' && type !== 'button' && type !== 'reset');
+          const isDestructive = /delete|remove|destroy|drop|purge|revoke|transfer|pay/i.test(txt + ' ' + (el.id || '') + ' ' + (el.className || ''));
+          return { found: true, isFormSubmit, isDestructive, label: txt, tag, inputType: type || undefined, autocomplete, visible };
+        })()`)) as {
+          found: boolean;
+          isFormSubmit: boolean;
+          isDestructive: boolean;
+          label: string;
+          tag?: string;
+          inputType?: string;
+          autocomplete?: string;
+          visible?: boolean;
+        };
+        return {
+          found: res.found,
+          currentUrl,
+          frameOrigin: frameUrl ? new URL(frameUrl).origin : undefined,
+          isFormSubmit: res.isFormSubmit,
+          isDestructive: res.isDestructive,
+          label: res.label,
+          tag: res.tag,
+          inputType: res.inputType,
+          autocomplete: res.autocomplete,
+          visible: res.visible,
+        };
+      } catch {
+        return { found: false, currentUrl, isFormSubmit: false, isDestructive: false, label: '' };
+      }
+    },
+    click: async (selector: string, frameUrl?: string) => {
+      const targetFrame = resolveExecutionFrame(view, frameUrl);
+      if (!targetFrame) return { ok: false, error: 'Target iframe not found or not loaded.' };
+      const selLiteral = JSON.stringify(selector);
+      try {
+        const clicked = (await targetFrame.executeJavaScript(`(() => {
+          const el = document.querySelector(${selLiteral});
+          if (!el) return false;
+          el.scrollIntoView({ block: 'center' });
+          el.click();
+          return true;
+        })()`)) as boolean;
+        if (!clicked) return { ok: false, error: 'Element not found.' };
+        await new Promise((r) => setTimeout(r, 350));
+        return { ok: true, urlAfter: view.webContents.getURL() };
+      } catch (err) {
+        return { ok: false, error: redactSecrets(String(err)) };
+      }
+    },
+    typeSecret: async (selector: string, secretValue: string, frameUrl?: string) => {
+      const targetFrame = resolveExecutionFrame(view, frameUrl);
+      if (!targetFrame) return { ok: false, error: 'Target iframe not found.' };
+      const selLiteral = JSON.stringify(selector);
+      try {
+        const ready = (await targetFrame.executeJavaScript(`(() => {
+          const el = document.querySelector(${selLiteral});
+          if (!el || typeof el.focus !== 'function') return false;
+          const rect = el.getBoundingClientRect();
+          const style = getComputedStyle(el);
+          if (rect.width <= 0 || rect.height <= 0 || style.visibility === 'hidden' || style.display === 'none') return false;
+          el.focus();
+          return document.activeElement === el;
+        })()`)) as boolean;
+        if (!ready) return { ok: false, error: 'Target field is not visible or could not retain focus.' };
+        // Clear existing characters only after verifying live focus; insertText never touches JS strings
+        await targetFrame.executeJavaScript(`(() => {
+          const el = document.activeElement;
+          if (el && 'value' in el) el.value = '';
+        })()`);
+        const stillFocused = (await targetFrame.executeJavaScript(`(() => {
+          const el = document.querySelector(${selLiteral});
+          return Boolean(el && document.activeElement === el);
+        })()`)) as boolean;
+        if (!stillFocused) return { ok: false, error: 'Focus moved away before credential injection.' };
+        await view.webContents.insertText(secretValue);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Failed to inject credential cleanly.' };
+      }
+    },
+    captureScreenshot: async ({ maxWidth }) => {
+      const url = view.webContents.getURL();
+      let origin: string;
+      try {
+        origin = new URL(url).origin;
+      } catch {
+        return { ok: false, reason: 'Screenshot denied: target URL is not inspectable.' };
+      }
+
+      const dbg = view.webContents.debugger;
+      let attachedDebugger = false;
+      let scriptExecutionDisabled = false;
+      let restoreMasks: (() => Promise<void>) | null = null;
+
+      try {
+        // Cross-origin subframes cannot be traversed or masked from the top target, so deny.
+        for (const f of view.webContents.mainFrame.framesInSubtree) {
+          if (f === view.webContents.mainFrame || !f.url || f.url === 'about:blank') continue;
+          if (new URL(f.url).origin !== origin) {
+            return {
+              ok: false,
+              reason: `Screenshot denied: cross-origin iframe (${new URL(f.url).origin}) cannot be safely masked.`,
+            };
+          }
+        }
+
+        if (!dbg.isAttached()) {
+          dbg.attach('1.3');
+          attachedDebugger = true;
+        }
+        await dbg.sendCommand('DOM.enable');
+        await dbg.sendCommand('Page.enable');
+
+        // Freeze page scripts BEFORE inspecting or masking. Any mask created while page JS
+        // runs can be stripped by a MutationObserver before control returns to main.
+        try {
+          await dbg.sendCommand('Emulation.setScriptExecutionDisabled', { value: true });
+          scriptExecutionDisabled = true;
+        } catch {
+          return {
+            ok: false,
+            reason: 'Screenshot denied: unable to freeze page scripts while masking secret fields.',
+          };
+        }
+
+        const docTree = (await dbg.sendCommand('DOM.getDocument', {
+          depth: -1,
+          pierce: true,
+        })) as { root?: CdpDomNode };
+
+        if (!docTree.root) {
+          return { ok: false, reason: 'Screenshot denied: could not inspect target DOM.' };
+        }
+        if (hasClosedShadowRoot(docTree.root)) {
+          return {
+            ok: false,
+            reason: 'Screenshot denied: closed shadow root detected; secret masking cannot be guaranteed.',
+          };
+        }
+
+        // Hides secret-bearing fields through the DOM domain (no page JS). Inline
+        // `!important` outranks page CSS, and the frozen page cannot undo it.
+        const mask = await hideFieldsForCapture(
+          (method, params) => dbg.sendCommand(method, params),
+          docTree.root
+        );
+        restoreMasks = mask.restore;
+
+        // Let the compositor paint the hidden fields before capturing.
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        const shot = (await dbg.sendCommand('Page.captureScreenshot', {
+          format: 'png',
+          captureBeyondViewport: false,
+        })) as { data?: string };
+        if (!shot.data) {
+          return { ok: false, reason: 'Screenshot denied: capture returned no image data.' };
+        }
+
+        const nativeImg = nativeImage.createFromBuffer(Buffer.from(shot.data, 'base64'));
+        if (nativeImg.isEmpty()) {
+          return { ok: false, reason: 'Screenshot denied: captured image could not be decoded.' };
+        }
+        const size = nativeImg.getSize();
+        const scaled = size.width > maxWidth ? nativeImg.resize({ width: maxWidth }) : nativeImg;
+        let buf = scaled.toJPEG(80);
+        if (buf.length > MAX_SCREENSHOT_BYTES) {
+          buf = scaled.toJPEG(60);
+        }
+        if (buf.length > MAX_SCREENSHOT_BYTES) {
+          return { ok: false, reason: `Screenshot exceeds max payload cap (${buf.length} > ${MAX_SCREENSHOT_BYTES} bytes).` };
+        }
+        return {
+          ok: true,
+          mimeType: 'image/jpeg',
+          base64: buf.toString('base64'),
+          bytes: buf.length,
+          origin,
+          maskedSecretCount: mask.maskedCount,
+        };
+      } catch (err) {
+        return { ok: false, reason: `Screenshot failed fail-closed: ${redactSecrets(String(err))}` };
+      } finally {
+        if (restoreMasks) {
+          await restoreMasks().catch(() => {});
+        }
+        if (scriptExecutionDisabled && dbg.isAttached()) {
+          try {
+            await dbg.sendCommand('Emulation.setScriptExecutionDisabled', { value: false });
+          } catch {
+            // Detach below also clears emulation state.
+          }
+        }
+        if (attachedDebugger && dbg.isAttached()) {
+          try {
+            dbg.detach();
+          } catch {
+            // Ignore detach error
+          }
+        }
       }
     },
   };
@@ -180,42 +483,49 @@ function listWorkspaceFiles(root: string): WorkspaceFileEntry[] {
 
 function setupTargetBrowserView(win: BrowserWindow): void {
   const targetSession = session.fromPartition('karo-target');
+  const sessionDnsLookup = getSessionDnsLookup();
 
   targetSession.webRequest.onBeforeRequest((details, callback) => {
     if (details.url === 'about:blank') {
       callback({ cancel: false });
       return;
     }
-    const decision = runtime.getEngine().isTargetAllowed(details.url);
-    if (!decision.allowed) {
-      try {
-        runtime.getLedger().append({
-          actor: 'browser',
-          action: 'browser.request',
-          target: details.url,
-          decision: 'block',
-          reason: decision.reason,
-        });
-      } catch {
-        // Fail closed below regardless
-      }
-      if (details.resourceType === 'mainFrame') {
-        mainWindow?.webContents.send('karo:browser-event', {
-          url: details.url,
-          blocked: decision.reason,
-        });
-      }
-      callback({ cancel: true });
-      return;
-    }
-    callback({ cancel: false });
+    void validateNavigationHop(details.url, runtime.getEngine(), sessionDnsLookup)
+      .then((decision) => {
+        if (!decision.allowed) {
+          const safeUrl = redactUrl(details.url);
+          try {
+            runtime.getLedger().append({
+              actor: 'browser',
+              action: 'browser.request',
+              target: safeUrl,
+              decision: 'block',
+              reason: decision.reason,
+            });
+          } catch {
+            // Fail closed below regardless
+          }
+          if (details.resourceType === 'mainFrame') {
+            mainWindow?.webContents.send('karo:browser-event', {
+              url: safeUrl,
+              blocked: decision.reason,
+            });
+          }
+          callback({ cancel: true });
+          return;
+        }
+        callback({ cancel: false });
+      })
+      .catch(() => {
+        callback({ cancel: true });
+      });
   });
 
   targetSession.webRequest.onHeadersReceived((details, callback) => {
     if (details.resourceType === 'mainFrame' && details.responseHeaders) {
-      lastBrowserAudit = analyzeSecurityHeaders(details.url, details.responseHeaders, details.statusCode);
+      lastBrowserAudit = analyzeSecurityHeaders(redactUrl(details.url), details.responseHeaders, details.statusCode);
       mainWindow?.webContents.send('karo:browser-event', {
-        url: details.url,
+        url: redactUrl(details.url),
         audit: lastBrowserAudit,
       });
     }
@@ -233,7 +543,76 @@ function setupTargetBrowserView(win: BrowserWindow): void {
   });
   targetBrowserView.setBackgroundColor('#08080A');
   targetBrowserView.setVisible(false);
-  targetBrowserView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  const checkSyncScope = (rawUrl: string, action: string): boolean => {
+    if (rawUrl === 'about:blank') return true;
+    const dec = runtime.getEngine().isTargetAllowed(rawUrl);
+    if (!dec.allowed) {
+      const safeUrl = redactUrl(rawUrl);
+      runtime.getLedger().append({ actor: 'browser', action, target: safeUrl, decision: 'block', reason: dec.reason });
+      mainWindow?.webContents.send('karo:browser-event', { url: safeUrl, blocked: dec.reason });
+      return false;
+    }
+    return true;
+  };
+
+  targetBrowserView.webContents.setWindowOpenHandler(({ url }) => {
+    const safeUrl = url ? redactUrl(url) : '(empty)';
+    runtime.getLedger().append({
+      actor: 'browser',
+      action: 'browser.window_open',
+      target: safeUrl,
+      decision: 'block',
+      reason: 'Popup window.open blocked by scope guard.',
+    });
+    mainWindow?.webContents.send('karo:browser-event', {
+      url: url ? safeUrl : 'about:blank',
+      blocked: `Blocked popup window.open to ${safeUrl}`,
+    });
+    return { action: 'deny' };
+  });
+
+  targetBrowserView.webContents.on('will-navigate', (ev, url) => {
+    if (!checkSyncScope(url, 'browser.will_navigate')) {
+      ev.preventDefault();
+    }
+  });
+
+  targetBrowserView.webContents.on('will-redirect', (ev, url) => {
+    if (!checkSyncScope(url, 'browser.will_redirect')) {
+      ev.preventDefault();
+    }
+  });
+
+  targetBrowserView.webContents.on('did-frame-navigate', (_ev, url, _httpCode, _statusText, isMainFrame) => {
+    if (url === 'about:blank') return;
+    void validateNavigationHop(url, runtime.getEngine(), sessionDnsLookup)
+      .then((res) => {
+        if (!res.allowed) {
+          const safeUrl = redactUrl(url);
+          runtime.getLedger().append({ actor: 'browser', action: 'browser.frame_navigated', target: safeUrl, decision: 'block', reason: res.reason });
+          if (isMainFrame) {
+            void targetBrowserView?.webContents.loadURL('about:blank');
+            mainWindow?.webContents.send('karo:browser-event', { url: safeUrl, blocked: res.reason });
+          }
+        }
+      })
+      .catch(() => {
+        if (isMainFrame) void targetBrowserView?.webContents.loadURL('about:blank');
+      });
+  });
+
+  targetSession.on('will-download', (ev, item) => {
+    ev.preventDefault();
+    runtime.getLedger().append({
+      actor: 'browser',
+      action: 'browser.download',
+      target: redactUrl(item.getURL()),
+      decision: 'block',
+      reason: 'Downloads denied by default.',
+    });
+  });
+
   win.contentView.addChildView(targetBrowserView);
 }
 
@@ -273,6 +652,34 @@ function createWindow(): void {
   });
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  const blockMainWindowNavigation = (event: Electron.Event, rawUrl: string, action: string): void => {
+    if (isTrustedMainWindowUrl(rawUrl)) return;
+    event.preventDefault();
+    const safeUrl = redactUrl(rawUrl);
+    try {
+      runtime.getLedger().append({
+        actor: 'security',
+        action,
+        target: safeUrl,
+        decision: 'block',
+        reason: 'Main window navigation outside the trusted Karo renderer was blocked.',
+      });
+    } catch {
+      // Fail closed even if the audit write fails.
+    }
+  };
+
+  mainWindow.webContents.on('will-frame-navigate', (details) => {
+    blockMainWindowNavigation(details, details.url, 'browser.main_frame_navigate');
+  });
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    blockMainWindowNavigation(event, url, 'browser.main_will_navigate');
+  });
+  mainWindow.webContents.on('will-redirect', (event, url) => {
+    blockMainWindowNavigation(event, url, 'browser.main_will_redirect');
+  });
+
   setupTargetBrowserView(mainWindow);
 
   if (process.env.ELECTRON_RENDERER_URL) {
@@ -289,6 +696,7 @@ function createWindow(): void {
         // Ignore cleanup errors
       }
     }
+    runtime.getApprovalGate().dismissAllPending();
     for (const ctrl of activeAborts.values()) {
       ctrl.abort();
     }
@@ -300,7 +708,37 @@ function createWindow(): void {
 }
 
 function registerIpc(): void {
-  ipcMain.handle('karo:get-state', () => {
+  const handle = <TArgs extends unknown[], TResult>(
+    channel: string,
+    listener: (event: IpcMainInvokeEvent, ...args: TArgs) => TResult
+  ): void => {
+    ipcMain.handle(channel, (event, ...args) => {
+      const frame = event.senderFrame;
+      const senderUrl = frame?.url ?? event.sender.getURL();
+      const trusted =
+        Boolean(mainWindow) &&
+        event.sender === mainWindow!.webContents &&
+        frame === mainWindow!.webContents.mainFrame &&
+        isTrustedMainWindowUrl(senderUrl);
+      if (!trusted) {
+        try {
+          runtime.getLedger().append({
+            actor: 'security',
+            action: 'ipc.untrusted_sender',
+            target: redactUrl(senderUrl),
+            decision: 'block',
+            reason: 'IPC invocation from a frame outside the trusted Karo renderer was denied.',
+          });
+        } catch {
+          // Throw below regardless.
+        }
+        throw new Error('IPC denied: untrusted sender frame.');
+      }
+      return listener(event, ...(args as TArgs));
+    });
+  };
+
+  handle('karo:get-state', () => {
     const verification = runtime.getLedger().verify();
     return {
       workspaceRoot: runtime.getRepoRoot(),
@@ -311,10 +749,11 @@ function registerIpc(): void {
       modifiedFiles: runtime.getWorktrees().getModifiedFiles(),
       findings: runtime.getFindings(),
       jobs: [...jobs],
+      browserPolicy: getBrowserPolicyState(),
     };
   });
 
-  ipcMain.handle('karo:select-workspace', async () => {
+  handle('karo:select-workspace', async () => {
     if (!mainWindow) return null;
     const picked = await dialog.showOpenDialog(mainWindow, {
       properties: ['openDirectory'],
@@ -323,14 +762,66 @@ function registerIpc(): void {
     if (picked.canceled || !picked.filePaths[0]) return null;
     const nextRoot = picked.filePaths[0];
     runtime = new KaroRuntime(nextRoot);
+    bindApprovalResponder();
     saveLastWorkspace(nextRoot);
+    emitPolicyChanged();
     return { workspaceRoot: nextRoot, scope: runtime.getScope() };
   });
 
-  ipcMain.handle('karo:save-scope', (_e, patch) => runtime.updateScope(patch));
-  ipcMain.handle('karo:list-files', () => listWorkspaceFiles(runtime.getRepoRoot()));
+  handle('karo:save-scope', (_e, patch: Parameters<KaroRuntime['updateScope']>[0]) => {
+    const next = runtime.updateScope(patch);
+    emitPolicyChanged();
+    return next;
+  });
 
-  ipcMain.handle('karo:read-file', (_e, relPath: string) => {
+  handle('karo:confirm-cloud-egress', (_e, acceptedWarning: boolean) => {
+    const optedIn = runtime.confirmCloudEgress(acceptedWarning);
+    emitPolicyChanged();
+    return { cloudEgressOptedIn: optedIn };
+  });
+
+  handle('karo:revoke-grants', () => {
+    const revoked = runtime.getApprovalGate().revokeAll();
+    emitPolicyChanged();
+    return { revoked };
+  });
+
+  handle('karo:approval-respond', (_e, rawDecision) => {
+    const decision = ApprovalDecisionSchema.parse(rawDecision);
+    const recorded = runtime.getApprovalGate().resolvePendingPrompt(decision);
+    emitPolicyChanged();
+    return { recorded };
+  });
+
+  handle('karo:secret-ref-set', (_e, ref: string, value: string) => {
+    const saved = vault.setSecretRef(ref, value);
+    if (saved) {
+      runtime.getLedger().append({
+        actor: 'operator',
+        action: 'vault.secret_set',
+        target: ref,
+        decision: 'info',
+        reason: 'Stored DPAPI-encrypted secretRef in KeyVault (value never logged).',
+      });
+    }
+    emitPolicyChanged();
+    return { saved };
+  });
+
+  handle('karo:secret-ref-clear', (_e, ref: string) => {
+    const cleared = vault.clearSecretRef(ref);
+    emitPolicyChanged();
+    return { cleared };
+  });
+
+  handle('karo:screenshot-preview', (_e, handleId: string) => {
+    const entry = runtime.getScreenshotStore().get(handleId);
+    if (!entry) return { ok: false, error: 'Screenshot handle expired or unavailable.' };
+    return { ok: true, dataUrl: `data:${entry.mimeType};base64,${entry.base64}` };
+  });
+  handle('karo:list-files', () => listWorkspaceFiles(runtime.getRepoRoot()));
+
+  handle('karo:read-file', (_e, relPath: string) => {
     const check = runtime.getEngine().checkRepoPath(relPath);
     if (!check.allowed || !check.normalizedTarget) {
       return { ok: false, error: check.reason };
@@ -343,10 +834,10 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('karo:vault-set', (_e, apiKey: string) => ({ saved: vault.setKey(apiKey) }));
-  ipcMain.handle('karo:vault-clear', () => ({ cleared: vault.clearKey() }));
+  handle('karo:vault-set', (_e, apiKey: string) => ({ saved: vault.setKey(apiKey) }));
+  handle('karo:vault-clear', () => ({ cleared: vault.clearKey() }));
 
-  ipcMain.handle('karo:agent-run', async (_e, req: AgentRunRequest) => {
+  handle('karo:agent-run', async (_e, req: AgentRunRequest) => {
     const jobId = `ai-${Date.now()}`;
     const controller = new AbortController();
     activeAborts.set(jobId, controller);
@@ -357,6 +848,8 @@ function registerIpc(): void {
         ...req,
         apiKey: vault.getKey(),
         browser: buildDesktopBrowserDriver(),
+        resolveSecretRef: (ref) => vault.resolveSecretRef(ref),
+        dnsLookup: getSessionDnsLookup(),
         signal: controller.signal,
         untrustedContext: lastBrowserAudit
           ? { source: lastBrowserAudit.url, body: JSON.stringify(lastBrowserAudit) }
@@ -367,6 +860,7 @@ function registerIpc(): void {
       });
       activeAborts.delete(jobId);
       updateJobStatus(jobId, 'done');
+      emitPolicyChanged();
       if (res.findingsAdded.length > 0) {
         mainWindow?.webContents.send('karo:findings-changed', runtime.getFindings());
       }
@@ -392,7 +886,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('karo:term-run', (_e, command: string, accessMode: AccessMode) => {
+  handle('karo:term-run', (_e, command: string, accessMode: AccessMode) => {
     const evalRes = runtime.getEngine().evaluateCommand(command, accessMode);
     runtime.getLedger().append({
       actor: 'terminal',
@@ -444,7 +938,7 @@ function registerIpc(): void {
     return { ok: true, jobId };
   });
 
-  ipcMain.handle('karo:job-stop', (_e, jobId: string) => {
+  handle('karo:job-stop', (_e, jobId: string) => {
     const abortCtrl = activeAborts.get(jobId);
     if (abortCtrl) {
       abortCtrl.abort();
@@ -462,26 +956,29 @@ function registerIpc(): void {
     return { stopped: false };
   });
 
-  ipcMain.handle('karo:browser-nav', async (_e, rawUrl: string) => {
-    const normalized = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
-    const decision = runtime.getEngine().isTargetAllowed(normalized);
+  handle('karo:browser-nav', async (_e, rawUrl: string) => {
+    const trimmed = rawUrl.trim();
+    const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+    const normalized = hasExplicitScheme ? trimmed : `https://${trimmed}`;
+    const safeUrl = redactUrl(normalized);
+    const decision = await validateNavigationHop(normalized, runtime.getEngine(), getSessionDnsLookup());
     runtime.getLedger().append({
       actor: 'browser',
       action: 'browser.navigate',
-      target: normalized,
+      target: safeUrl,
       decision: decision.allowed ? 'allow' : 'block',
       reason: decision.reason,
     });
     if (!decision.allowed) {
-      return { allowed: false, url: normalized, reason: decision.reason };
+      return { allowed: false, url: safeUrl, reason: decision.reason };
     }
     if (targetBrowserView) {
       void targetBrowserView.webContents.loadURL(normalized);
     }
-    return { allowed: true, url: normalized };
+    return { allowed: true, url: safeUrl };
   });
 
-  ipcMain.handle('karo:browser-bounds', (_e, bounds: BrowserBounds) => {
+  handle('karo:browser-bounds', (_e, bounds: BrowserBounds) => {
     if (!targetBrowserView) return;
     if (!bounds.visible || bounds.width < 10 || bounds.height < 10) {
       targetBrowserView.setVisible(false);
@@ -496,9 +993,9 @@ function registerIpc(): void {
     targetBrowserView.setVisible(true);
   });
 
-  ipcMain.handle('karo:browser-audit', () => lastBrowserAudit);
+  handle('karo:browser-audit', () => lastBrowserAudit);
 
-  ipcMain.handle('karo:worktree-create', (_e, slug: string) => {
+  handle('karo:worktree-create', (_e, slug: string) => {
     try {
       const info = runtime.getWorktrees().createFixWorktree(slug);
       runtime.getLedger().append({
@@ -514,7 +1011,7 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('karo:worktree-diff', (_e, slug: string) => {
+  handle('karo:worktree-diff', (_e, slug: string) => {
     try {
       return { ok: true, diff: runtime.getWorktrees().getDiff(slug) };
     } catch (err) {
@@ -522,13 +1019,14 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('karo:ledger-verify', () => runtime.getLedger().verify());
+  handle('karo:ledger-verify', () => runtime.getLedger().verify());
 }
 
 void app.whenReady().then(() => {
   const initialRoot = resolveInitialWorkspaceRoot();
   runtime = new KaroRuntime(initialRoot);
   vault = new KeyVault(app.getPath('userData'));
+  bindApprovalResponder();
   registerIpc();
   createWindow();
   app.on('activate', () => {

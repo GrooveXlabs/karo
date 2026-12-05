@@ -13,6 +13,8 @@ function makeScope(repoRoot: string, patch?: Partial<ScopeConfig>): ScopeConfig 
     allowedTargets: ['*.staging.acme.com', '10.10.0.0/24'],
     deniedTargets: ['db.staging.acme.com', '10.10.0.99'],
     allowPrivateNetwork: false,
+    browserCapability: 'read-only',
+    screenshotEgress: 'deny',
     createdAt: new Date().toISOString(),
     ...patch,
   };

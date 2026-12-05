@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AuditEntrySchema, type AuditEntry } from '@shared/schemas';
-import { redactSecrets } from '@core/security/sanitizer';
+import { redactUrl } from '@core/security/sanitizer';
 
 const GENESIS_HASH = '0'.repeat(64);
 
@@ -53,9 +53,9 @@ export class AuditLedger {
       timestamp: new Date().toISOString(),
       actor: input.actor,
       action: input.action,
-      target: redactSecrets(input.target),
+      target: redactUrl(input.target),
       decision: input.decision,
-      reason: redactSecrets(input.reason),
+      reason: redactUrl(input.reason),
       prevHash,
     };
     const entryHash = computeEntryHash(base);

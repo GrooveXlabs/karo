@@ -1,7 +1,7 @@
 import type { AgentStepTrace, EffortLevel, FindingItem } from '@shared/schemas';
 import type { LlmChatFn, LlmMessage } from '@core/ai/routerClient';
 import { wrapUntrustedPayload } from '@core/security/sanitizer';
-import { executeScopedTool, KARO_TOOLS, type ToolExecutionContext } from './toolRegistry';
+import { executeScopedTool, getActiveKaroTools, type ToolExecutionContext } from './toolRegistry';
 
 export interface AgentLoopInput {
   prompt: string;
@@ -50,6 +50,8 @@ export async function runAgentLoop(
   let hasCost = false;
   let stepCounter = 0;
 
+  const activeTools = getActiveKaroTools(deps.toolCtx.browserCapability);
+
   for (let round = 1; round <= maxRounds; round++) {
     if (input.signal?.aborted) {
       throw new Error('Agent execution stopped by operator.');
@@ -57,7 +59,7 @@ export async function runAgentLoop(
 
     const turn = await deps.chatTurn({
       messages,
-      tools: KARO_TOOLS,
+      tools: activeTools,
       model: input.model,
       effort: input.effort,
       apiKey: input.apiKey,
@@ -85,6 +87,8 @@ export async function runAgentLoop(
       tool_calls: turn.toolCalls,
     });
 
+    const pendingImages: Array<{ mimeType: 'image/jpeg' | 'image/png'; base64: string }> = [];
+
     for (const tc of turn.toolCalls) {
       if (input.signal?.aborted) {
         throw new Error('Agent execution stopped by operator.');
@@ -107,6 +111,9 @@ export async function runAgentLoop(
       if (outcome.findingAdded) {
         findingsAdded.push(outcome.findingAdded);
       }
+      if (outcome.imageAttachment) {
+        pendingImages.push(outcome.imageAttachment);
+      }
 
       const finalTrace: AgentStepTrace = {
         id: stepId,
@@ -124,6 +131,19 @@ export async function runAgentLoop(
         role: 'tool',
         tool_call_id: tc.id,
         content: outcome.output,
+      });
+    }
+
+    if (pendingImages.length > 0) {
+      messages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Attached secret-masked screenshot frame(s) from the scoped browser:' },
+          ...pendingImages.map((img) => ({
+            type: 'image_url' as const,
+            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+          })),
+        ],
       });
     }
   }

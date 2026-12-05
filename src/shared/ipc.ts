@@ -1,11 +1,15 @@
 import type {
   AccessMode,
   AgentStepTrace,
+  ApprovalDecision,
+  ApprovalPrompt,
+  BrowserCapability,
   EffortLevel,
   FindingItem,
   HeaderAuditReport,
   JobItem,
   ScopeConfig,
+  ScreenshotEgress,
   WorkspaceFileEntry,
 } from './schemas';
 
@@ -44,6 +48,14 @@ export interface AgentRunResult {
   findingsAdded: FindingItem[];
 }
 
+export interface BrowserPolicyState {
+  browserCapability: BrowserCapability;
+  screenshotEgress: ScreenshotEgress;
+  cloudEgressOptedIn: boolean;
+  secretRefs: string[];
+  activeGrants: Array<{ id: string; origin: string; actionClass: string; riskClass: string; remainingUses: number; expiresAt: string }>;
+}
+
 export interface KaroDesktopApi {
   getState: () => Promise<{
     workspaceRoot: string;
@@ -54,9 +66,18 @@ export interface KaroDesktopApi {
     modifiedFiles: string[];
     findings: FindingItem[];
     jobs: JobItem[];
+    browserPolicy: BrowserPolicyState;
   }>;
   selectWorkspace: () => Promise<{ workspaceRoot: string; scope: ScopeConfig } | null>;
-  saveScope: (scope: Partial<Pick<ScopeConfig, 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork'>>) => Promise<ScopeConfig>;
+  saveScope: (
+    scope: Partial<Pick<ScopeConfig, 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork' | 'browserCapability' | 'screenshotEgress'>>
+  ) => Promise<ScopeConfig>;
+  confirmCloudEgress: (acceptedWarning: boolean) => Promise<{ cloudEgressOptedIn: boolean }>;
+  revokeApprovalGrants: () => Promise<{ revoked: number }>;
+  respondApproval: (decision: ApprovalDecision) => Promise<{ recorded: boolean }>;
+  setSecretRef: (ref: string, value: string) => Promise<{ saved: boolean }>;
+  clearSecretRef: (ref: string) => Promise<{ cleared: boolean }>;
+  getScreenshotPreview: (handleId: string) => Promise<{ ok: boolean; dataUrl?: string; error?: string }>;
   listFiles: () => Promise<WorkspaceFileEntry[]>;
   readFilePreview: (relPath: string) => Promise<{ ok: boolean; content?: string; error?: string }>;
   setVaultKey: (apiKey: string) => Promise<{ saved: boolean }>;
@@ -75,4 +96,6 @@ export interface KaroDesktopApi {
   onJobsChanged: (cb: (jobs: JobItem[]) => void) => () => void;
   onAgentStep: (cb: (step: AgentStepTrace) => void) => () => void;
   onFindingsChanged: (cb: (findings: FindingItem[]) => void) => () => void;
+  onApprovalRequest: (cb: (prompt: ApprovalPrompt) => void) => () => void;
+  onPolicyChanged: (cb: (policy: BrowserPolicyState) => void) => () => void;
 }

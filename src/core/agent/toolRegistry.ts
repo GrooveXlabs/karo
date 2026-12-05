@@ -3,17 +3,45 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { FindingItemSchema, type AccessMode, type FindingItem, type HeaderAuditReport } from '@shared/schemas';
+import {
+  FindingItemSchema,
+  type AccessMode,
+  type BrowserCapability,
+  type FindingItem,
+  type HeaderAuditReport,
+  type ScreenshotEgress,
+} from '@shared/schemas';
 import type { ToolDefinition } from '@core/ai/routerClient';
 import type { AuditLedger } from '@core/audit/auditLedger';
+import {
+  fetchWithRedirectGuard,
+  validateFrameOriginAccess,
+  validateNavigationHop,
+  validateSelector,
+  type DnsLookupFn,
+} from '@core/browser/navigationGuard';
+import {
+  EphemeralScreenshotStore,
+  evaluateScreenshotEgress,
+  MAX_SCREENSHOT_WIDTH,
+} from '@core/browser/screenshotPolicy';
 import type { WorktreeManager } from '@core/git/worktreeManager';
+import type { ApprovalGate } from '@core/policy/approvalGate';
 import { checkDirectoryContainment, type ScopeEngine } from '@core/scope/scopeEngine';
-import { redactSecrets, wrapUntrustedPayload } from '@core/security/sanitizer';
+import { redactSecrets, redactUrl, wrapUntrustedPayload } from '@core/security/sanitizer';
 
 const execFileAsync = promisify(execFile);
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.karo', 'dist', 'out', 'release']);
 const MAX_SEARCH_BYTES = 512 * 1024;
+
+export interface MaskedInputEntry {
+  name?: string;
+  type: string;
+  autocomplete?: string;
+  hasValue: boolean;
+  maskedValue: string;
+}
 
 export interface BrowserDomSnapshot {
   url: string;
@@ -21,21 +49,60 @@ export interface BrowserDomSnapshot {
   text: string;
   formsCount: number;
   links: string[];
+  maskedInputs?: MaskedInputEntry[];
 }
+
+export interface ClickTargetInspection {
+  found: boolean;
+  currentUrl: string;
+  frameOrigin?: string;
+  isFormSubmit: boolean;
+  isDestructive: boolean;
+  label: string;
+  tag?: string;
+  inputType?: string;
+  autocomplete?: string;
+  visible?: boolean;
+}
+
+export type ScreenshotCaptureResult =
+  | {
+      ok: true;
+      mimeType: 'image/jpeg' | 'image/png';
+      base64: string;
+      bytes: number;
+      origin: string;
+      maskedSecretCount: number;
+    }
+  | { ok: false; reason: string };
 
 export interface BrowserDriver {
   navigate: (url: string) => Promise<{ ok: boolean; url: string; title?: string; error?: string }>;
+  getCurrentUrl?: () => Promise<string | null>;
   readDom: () => Promise<BrowserDomSnapshot | null>;
+  inspectTarget?: (selector: string, frameUrl?: string) => Promise<ClickTargetInspection>;
+  click?: (selector: string, frameUrl?: string) => Promise<{ ok: boolean; urlAfter?: string; error?: string }>;
+  typeSecret?: (selector: string, secretValue: string, frameUrl?: string) => Promise<{ ok: boolean; error?: string }>;
+  captureScreenshot?: (opts: { maxWidth: number }) => Promise<ScreenshotCaptureResult>;
 }
 
 export interface ToolExecutionContext {
   repoRoot: string;
   accessMode: AccessMode;
+  modelId?: string;
+  browserCapability?: BrowserCapability;
+  screenshotEgress?: ScreenshotEgress;
+  cloudEgressOptedIn?: boolean;
   engine: ScopeEngine;
   ledger: AuditLedger;
   worktrees: WorktreeManager;
   auditHeaders: (url: string) => Promise<HeaderAuditReport>;
   addFinding: (finding: FindingItem) => FindingItem;
+  approvalGate?: ApprovalGate;
+  resolveSecretRef?: (ref: string) => string | undefined;
+  screenshotStore?: EphemeralScreenshotStore;
+  dnsLookup?: DnsLookupFn;
+  fetchFn?: typeof fetch;
   browser?: BrowserDriver;
   signal?: AbortSignal;
 }
@@ -47,6 +114,7 @@ export interface ToolExecutionOutcome {
   summary: string;
   output: string;
   findingAdded?: FindingItem;
+  imageAttachment?: { mimeType: 'image/jpeg' | 'image/png'; base64: string };
 }
 
 export const KARO_TOOLS: ToolDefinition[] = [
@@ -217,6 +285,57 @@ export const KARO_TOOLS: ToolDefinition[] = [
   },
 ];
 
+export const KARO_INTERACTIVE_BROWSER_TOOLS: ToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'browser_click',
+      description: 'Click an element matching a safe CSS selector in the scoped browser (subject to ApprovalGate and scope/iframe checks).',
+      parameters: {
+        type: 'object',
+        required: ['selector'],
+        properties: {
+          selector: { type: 'string', description: 'Safe CSS selector (1-200 chars, no script/metacharacters).' },
+          frameUrl: { type: 'string', description: 'Optional iframe URL if targeting an embedded frame.' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_type',
+      description: 'Inject a vault-backed secretRef into a form field by CSS selector (plaintext secrets are never passed or returned).',
+      parameters: {
+        type: 'object',
+        required: ['selector', 'secretRef'],
+        properties: {
+          selector: { type: 'string', description: 'Safe CSS selector for the input element.' },
+          secretRef: { type: 'string', description: 'Named secret identifier in KeyVault (no raw passwords).' },
+          frameUrl: { type: 'string', description: 'Optional iframe URL if targeting an embedded frame.' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'browser_screenshot',
+      description: 'Capture a secret-masked screenshot of the scoped viewport governed by screenshotEgress policy and ApprovalGate.',
+      parameters: {
+        type: 'object',
+        properties: {
+          deliverToModel: { type: 'boolean', description: 'True to attach masked pixels to model context (requires local-vision or confirmed cloud-opt-in).' },
+        },
+      },
+    },
+  },
+];
+
+export function getActiveKaroTools(capability: BrowserCapability = 'read-only'): ToolDefinition[] {
+  return capability === 'interactive' ? [...KARO_TOOLS, ...KARO_INTERACTIVE_BROWSER_TOOLS] : KARO_TOOLS;
+}
+
 const ListFilesArgs = z.object({
   dir: z.string().optional(),
   maxDepth: z.number().int().min(1).max(4).optional(),
@@ -236,6 +355,27 @@ const SearchArgs = z.object({
 const UrlArgs = z.object({
   url: z.string().min(1),
 });
+
+const ClickArgs = z
+  .object({
+    selector: z.string().min(1).max(200),
+    frameUrl: z.string().optional(),
+  })
+  .strict();
+
+const TypeSecretArgs = z
+  .object({
+    selector: z.string().min(1).max(200),
+    secretRef: z.string().min(2).max(64).regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$/),
+    frameUrl: z.string().optional(),
+  })
+  .strict();
+
+const ScreenshotArgs = z
+  .object({
+    deliverToModel: z.boolean().optional(),
+  })
+  .strict();
 
 const RunCmdArgs = z.object({
   command: z.string().min(1),
@@ -265,19 +405,21 @@ const RecordFindingArgs = z.object({
 });
 
 function blockOutcome(ctx: ToolExecutionContext, action: string, target: string, reason: string): ToolExecutionOutcome {
+  const safeTarget = redactUrl(target);
+  const safeReason = redactUrl(reason);
   ctx.ledger.append({
     actor: 'agent',
     action,
-    target,
+    target: safeTarget,
     decision: 'block',
-    reason,
+    reason: safeReason,
   });
   return {
     ok: false,
     blocked: true,
-    target,
-    summary: reason,
-    output: JSON.stringify({ ok: false, blocked: true, error: reason }),
+    target: safeTarget,
+    summary: safeReason,
+    output: JSON.stringify({ ok: false, blocked: true, error: safeReason }),
   };
 }
 
@@ -289,14 +431,16 @@ function allowOutcome(
   output: string,
   findingAdded?: FindingItem
 ): ToolExecutionOutcome {
+  const safeTarget = redactUrl(target);
+  const safeSummary = redactUrl(summary);
   ctx.ledger.append({
     actor: 'agent',
     action,
-    target,
+    target: safeTarget,
     decision: 'allow',
-    reason: summary,
+    reason: safeSummary,
   });
-  return { ok: true, blocked: false, target, summary, output, findingAdded };
+  return { ok: true, blocked: false, target: safeTarget, summary: safeSummary, output: redactSecrets(output), findingAdded };
 }
 
 function parseJsonArgs(rawArgs: string): unknown {
@@ -335,6 +479,12 @@ export async function executeScopedTool(
       return handleBrowserNavigate(ctx, parsedJson);
     case 'browser_read_dom':
       return handleBrowserReadDom(ctx);
+    case 'browser_click':
+      return handleBrowserClick(ctx, parsedJson);
+    case 'browser_type':
+      return handleBrowserType(ctx, parsedJson);
+    case 'browser_screenshot':
+      return handleBrowserScreenshot(ctx, parsedJson);
     case 'run_command':
       return handleRunCommand(ctx, parsedJson);
     case 'create_fix_worktree':
@@ -494,18 +644,20 @@ async function handleAuditHeaders(ctx: ToolExecutionContext, raw: unknown): Prom
 
   try {
     const report = await ctx.auditHeaders(parsed.data.url);
+    const safeUrl = redactUrl(parsed.data.url);
+    const safeReport = { ...report, url: redactUrl(report.url) };
     return allowOutcome(
       ctx,
       'http.headers',
-      parsed.data.url,
+      safeUrl,
       `Header audit score ${report.score}%`,
-      wrapUntrustedPayload(parsed.data.url, JSON.stringify(report, null, 2))
+      wrapUntrustedPayload(safeUrl, JSON.stringify(safeReport, null, 2))
     );
   } catch (err) {
     return {
       ok: false,
       blocked: false,
-      target: parsed.data.url,
+      target: redactUrl(parsed.data.url),
       summary: redactSecrets(String(err)).slice(0, 140),
       output: JSON.stringify({ ok: false, error: redactSecrets(String(err)) }),
     };
@@ -516,54 +668,93 @@ async function handleBrowserNavigate(ctx: ToolExecutionContext, raw: unknown): P
   const parsed = UrlArgs.safeParse(raw);
   if (!parsed.success) return blockOutcome(ctx, 'browser.navigate', 'invalid', parsed.error.message);
 
-  const normalized = /^https?:\/\//i.test(parsed.data.url) ? parsed.data.url : `https://${parsed.data.url}`;
-  const decision = ctx.engine.isTargetAllowed(normalized);
-  if (!decision.allowed) {
-    return blockOutcome(ctx, 'browser.navigate', normalized, decision.reason);
+  const rawInput = parsed.data.url.trim();
+  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawInput);
+  const candidateUrl = hasExplicitScheme ? rawInput : `https://${rawInput}`;
+
+  const hopCheck = await validateNavigationHop(candidateUrl, ctx.engine, ctx.dnsLookup);
+  if (!hopCheck.allowed || !hopCheck.origin) {
+    return blockOutcome(ctx, 'browser.navigate', candidateUrl, hopCheck.reason);
+  }
+
+  // Cross-origin navigation requires explicit interactive approval when transitioning from a loaded origin.
+  const prevUrl = ctx.browser?.getCurrentUrl ? await ctx.browser.getCurrentUrl() : null;
+  let prevOrigin: string | null = null;
+  if (prevUrl && prevUrl !== 'about:blank') {
+    try {
+      prevOrigin = new URL(prevUrl).origin;
+    } catch {
+      prevOrigin = null;
+    }
+  }
+  if (prevOrigin && prevOrigin !== hopCheck.origin && ctx.approvalGate) {
+    const approval = await ctx.approvalGate.requestApproval({
+      origin: hopCheck.origin,
+      actionClass: 'navigate',
+      riskClass: 'read',
+      summary: `Cross-origin navigation from ${prevOrigin} to ${hopCheck.origin}`,
+    });
+    if (!approval.approved) {
+      return blockOutcome(ctx, 'browser.navigate', candidateUrl, approval.reason);
+    }
   }
 
   if (ctx.browser) {
-    const res = await ctx.browser.navigate(normalized);
+    const res = await ctx.browser.navigate(candidateUrl);
+    const safeUrl = redactUrl(res.url);
+    const safeRes = {
+      ok: res.ok,
+      url: safeUrl,
+      title: res.title ? redactSecrets(res.title) : undefined,
+      error: res.error ? redactSecrets(res.error) : undefined,
+    };
     if (!res.ok) {
       return {
         ok: false,
         blocked: false,
-        target: normalized,
-        summary: res.error ?? 'Navigation failed',
-        output: JSON.stringify(res),
+        target: redactUrl(candidateUrl),
+        summary: safeRes.error ?? 'Navigation failed',
+        output: JSON.stringify(safeRes),
       };
+    }
+    const postCheck = await validateNavigationHop(res.url, ctx.engine, ctx.dnsLookup);
+    if (!postCheck.allowed) {
+      return blockOutcome(ctx, 'browser.navigate', res.url, postCheck.reason);
     }
     return allowOutcome(
       ctx,
       'browser.navigate',
-      normalized,
-      `Navigated browser${res.title ? ` (${res.title.slice(0, 50)})` : ''}`,
-      wrapUntrustedPayload(normalized, JSON.stringify(res))
+      redactUrl(candidateUrl),
+      `Navigated browser${safeRes.title ? ` (${safeRes.title.slice(0, 50)})` : ''}`,
+      wrapUntrustedPayload(redactUrl(candidateUrl), JSON.stringify(safeRes))
     );
   }
 
-  // Headless CLI fallback: manual-redirect scoped GET preview
+  // Headless CLI fallback: manual-redirect scoped GET preview (<=5 hops, DNS/CIDR verified at each hop)
   try {
-    const res = await fetch(normalized, {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(10_000),
+    const { response, finalUrl, hops } = await fetchWithRedirectGuard(candidateUrl, ctx.engine, ctx.ledger, {
+      fetchFn: ctx.fetchFn,
+      dnsLookup: ctx.dnsLookup,
+      maxHops: 5,
+      timeoutMs: 10_000,
     });
-    const html = await res.text();
+    const html = await response.text();
     return allowOutcome(
       ctx,
       'browser.navigate',
-      normalized,
-      `CLI HTTP ${res.status} fetched`,
-      wrapUntrustedPayload(normalized, `HTTP ${res.status}\n${html.slice(0, 4000)}`)
+      redactUrl(finalUrl),
+      `CLI HTTP ${response.status} fetched (${hops} redirect hops)`,
+      wrapUntrustedPayload(redactUrl(finalUrl), `HTTP ${response.status}\n${html.slice(0, 4000)}`)
     );
   } catch (err) {
+    const msg = redactSecrets(String(err));
+    const isBlocked = msg.toLowerCase().includes('scope blocked') || msg.toLowerCase().includes('redirect');
     return {
       ok: false,
-      blocked: false,
-      target: normalized,
-      summary: redactSecrets(String(err)).slice(0, 140),
-      output: JSON.stringify({ ok: false, error: redactSecrets(String(err)) }),
+      blocked: isBlocked,
+      target: redactUrl(candidateUrl),
+      summary: msg.slice(0, 140),
+      output: JSON.stringify({ ok: false, blocked: isBlocked, error: msg }),
     };
   }
 }
@@ -590,18 +781,370 @@ async function handleBrowserReadDom(ctx: ToolExecutionContext): Promise<ToolExec
     };
   }
 
-  const decision = ctx.engine.isTargetAllowed(snap.url);
-  if (!decision.allowed) {
-    return blockOutcome(ctx, 'browser.dom', snap.url, decision.reason);
+  const hopDecision = await validateNavigationHop(snap.url, ctx.engine, ctx.dnsLookup);
+  if (!hopDecision.allowed) {
+    return blockOutcome(ctx, 'browser.dom', snap.url, hopDecision.reason);
   }
+
+  const safeUrl = redactUrl(snap.url);
+  // Enforce default masking on all captured input fields regardless of driver source.
+  const safeSnapshot: BrowserDomSnapshot = {
+    url: safeUrl,
+    title: redactSecrets(snap.title),
+    text: redactSecrets(snap.text),
+    formsCount: snap.formsCount,
+    links: snap.links.slice(0, 20).map((link) => redactUrl(link)),
+    maskedInputs: (snap.maskedInputs ?? []).map((inp) => ({
+      name: inp.name,
+      type: inp.type,
+      autocomplete: inp.autocomplete,
+      hasValue: inp.hasValue,
+      maskedValue: inp.hasValue ? '[MASKED]' : '',
+    })),
+  };
 
   return allowOutcome(
     ctx,
     'browser.dom',
-    snap.url,
-    `Captured DOM text (${snap.text.length} chars, ${snap.formsCount} forms)`,
-    wrapUntrustedPayload(snap.url, JSON.stringify(snap, null, 2))
+    safeUrl,
+    `Captured DOM text (${safeSnapshot.text.length} chars, ${safeSnapshot.formsCount} forms, ${safeSnapshot.maskedInputs?.length ?? 0} masked inputs)`,
+    wrapUntrustedPayload(safeUrl, JSON.stringify(safeSnapshot, null, 2))
   );
+}
+
+async function handleBrowserClick(ctx: ToolExecutionContext, raw: unknown): Promise<ToolExecutionOutcome> {
+  if ((ctx.browserCapability ?? 'read-only') !== 'interactive') {
+    return blockOutcome(
+      ctx,
+      'browser.click',
+      'policy',
+      "Browser capability is 'read-only'; enable 'interactive' capability in Scope policy to permit clicks."
+    );
+  }
+  const parsed = ClickArgs.safeParse(raw);
+  if (!parsed.success) return blockOutcome(ctx, 'browser.click', 'invalid', parsed.error.message);
+
+  const selCheck = validateSelector(parsed.data.selector);
+  if (!selCheck.ok) return blockOutcome(ctx, 'browser.click', parsed.data.selector, selCheck.reason);
+
+  if (!ctx.browser?.click || !ctx.browser?.inspectTarget) {
+    return {
+      ok: false,
+      blocked: false,
+      target: selCheck.selector,
+      summary: 'Interactive browser driver is unavailable.',
+      output: JSON.stringify({ ok: false, error: 'Interactive browser driver unavailable.' }),
+    };
+  }
+
+  const inspected = await ctx.browser.inspectTarget(selCheck.selector, parsed.data.frameUrl);
+  if (!inspected.found) {
+    return {
+      ok: false,
+      blocked: false,
+      target: selCheck.selector,
+      summary: `Element not found: ${selCheck.selector}`,
+      output: JSON.stringify({ ok: false, error: `Element matching selector not found.` }),
+    };
+  }
+
+  const mainHop = await validateNavigationHop(inspected.currentUrl, ctx.engine, ctx.dnsLookup);
+  if (!mainHop.allowed || !mainHop.origin) {
+    return blockOutcome(ctx, 'browser.click', inspected.currentUrl, mainHop.reason);
+  }
+
+  let frameOrigin: string | undefined = inspected.frameOrigin;
+  if (parsed.data.frameUrl || (inspected.frameOrigin && inspected.frameOrigin !== mainHop.origin)) {
+    const targetFrame = parsed.data.frameUrl ?? inspected.frameOrigin!;
+    const frameCheck = await validateFrameOriginAccess(inspected.currentUrl, targetFrame, ctx.engine, ctx.dnsLookup);
+    if (!frameCheck.allowed) {
+      return blockOutcome(ctx, 'browser.click', targetFrame, frameCheck.reason);
+    }
+    frameOrigin = frameCheck.isCrossOrigin ? frameCheck.frameOrigin : undefined;
+  }
+
+  const actionClass = inspected.isFormSubmit ? 'submit' : 'click';
+  const riskClass = inspected.isDestructive ? 'destructive' : inspected.isFormSubmit ? 'submit' : 'read';
+
+  if (!ctx.approvalGate) {
+    return blockOutcome(ctx, 'browser.click', mainHop.origin, 'ApprovalGate required for browser_click; denied fail-closed.');
+  }
+
+  const approval = await ctx.approvalGate.requestApproval({
+    origin: mainHop.origin,
+    actionClass,
+    riskClass,
+    selector: selCheck.selector,
+    frameOrigin,
+    fieldMeta: inspected.tag
+      ? {
+          tag: inspected.tag,
+          type: inspected.inputType,
+          autocomplete: inspected.autocomplete,
+          visible: inspected.visible ?? true,
+          frameOrigin,
+        }
+      : undefined,
+    summary: `Click '${selCheck.selector}' (${inspected.label.slice(0, 60) || actionClass})`,
+  });
+  if (!approval.approved) {
+    return blockOutcome(ctx, 'browser.click', mainHop.origin, approval.reason);
+  }
+
+  const clickRes = await ctx.browser.click(selCheck.selector, parsed.data.frameUrl);
+  if (!clickRes.ok) {
+    const safeErr = redactSecrets(clickRes.error ?? 'Click failed');
+    return {
+      ok: false,
+      blocked: false,
+      target: selCheck.selector,
+      summary: safeErr,
+      output: JSON.stringify({ ok: false, error: safeErr }),
+    };
+  }
+  if (clickRes.urlAfter) {
+    const postHop = await validateNavigationHop(clickRes.urlAfter, ctx.engine, ctx.dnsLookup);
+    if (!postHop.allowed) {
+      return blockOutcome(ctx, 'browser.click', clickRes.urlAfter, postHop.reason);
+    }
+  }
+
+  return allowOutcome(
+    ctx,
+    'browser.click',
+    `${mainHop.origin} (${selCheck.selector})`,
+    `Clicked '${selCheck.selector}' (${riskClass})`,
+    JSON.stringify({ ok: true, selector: selCheck.selector, urlAfter: redactUrl(clickRes.urlAfter ?? inspected.currentUrl) })
+  );
+}
+
+async function handleBrowserType(ctx: ToolExecutionContext, raw: unknown): Promise<ToolExecutionOutcome> {
+  if ((ctx.browserCapability ?? 'read-only') !== 'interactive') {
+    return blockOutcome(
+      ctx,
+      'browser.type',
+      'policy',
+      "Browser capability is 'read-only'; enable 'interactive' capability in Scope policy to permit credential typing."
+    );
+  }
+
+  const parsed = TypeSecretArgs.safeParse(raw);
+  if (!parsed.success) {
+    return blockOutcome(ctx, 'browser.type', 'invalid', 'browser_type accepts selector and secretRef only (plaintext strings rejected).');
+  }
+
+  const selCheck = validateSelector(parsed.data.selector);
+  if (!selCheck.ok) return blockOutcome(ctx, 'browser.type', parsed.data.selector, selCheck.reason);
+
+  if (!ctx.browser?.typeSecret || !ctx.browser?.inspectTarget) {
+    return {
+      ok: false,
+      blocked: false,
+      target: selCheck.selector,
+      summary: 'Interactive browser driver is unavailable.',
+      output: JSON.stringify({ ok: false, error: 'Interactive browser driver unavailable.' }),
+    };
+  }
+
+  const inspected = await ctx.browser.inspectTarget(selCheck.selector, parsed.data.frameUrl);
+  if (!inspected.found) {
+    return {
+      ok: false,
+      blocked: false,
+      target: selCheck.selector,
+      summary: `Input element not found: ${selCheck.selector}`,
+      output: JSON.stringify({ ok: false, error: 'Input element not found.' }),
+    };
+  }
+
+  const mainHop = await validateNavigationHop(inspected.currentUrl, ctx.engine, ctx.dnsLookup);
+  if (!mainHop.allowed || !mainHop.origin) {
+    return blockOutcome(ctx, 'browser.type', inspected.currentUrl, mainHop.reason);
+  }
+
+  let frameOrigin: string | undefined = inspected.frameOrigin;
+  if (parsed.data.frameUrl || (inspected.frameOrigin && inspected.frameOrigin !== mainHop.origin)) {
+    const targetFrame = parsed.data.frameUrl ?? inspected.frameOrigin!;
+    const frameCheck = await validateFrameOriginAccess(inspected.currentUrl, targetFrame, ctx.engine, ctx.dnsLookup);
+    if (!frameCheck.allowed) {
+      return blockOutcome(ctx, 'browser.type', targetFrame, frameCheck.reason);
+    }
+    frameOrigin = frameCheck.isCrossOrigin ? frameCheck.frameOrigin : undefined;
+  }
+
+  if (!ctx.approvalGate) {
+    return blockOutcome(ctx, 'browser.type', mainHop.origin, 'ApprovalGate required for browser_type; denied fail-closed.');
+  }
+
+  const approval = await ctx.approvalGate.requestApproval({
+    origin: mainHop.origin,
+    actionClass: 'type',
+    riskClass: 'credential',
+    selector: selCheck.selector,
+    frameOrigin,
+    fieldMeta: {
+      tag: inspected.tag ?? 'input',
+      type: inspected.inputType,
+      autocomplete: inspected.autocomplete,
+      visible: inspected.visible ?? true,
+      frameOrigin,
+      note: 'Residual risk: once typed, the active page DOM can read this field value.',
+    },
+    summary: `Inject vault secretRef '${parsed.data.secretRef}' into '${selCheck.selector}'`,
+  });
+  if (!approval.approved) {
+    return blockOutcome(ctx, 'browser.type', mainHop.origin, approval.reason);
+  }
+
+  // Re-query and verify element identity/visibility immediately before resolving & injecting secret
+  const recheck = await ctx.browser.inspectTarget(selCheck.selector, parsed.data.frameUrl);
+  if (
+    !recheck.found ||
+    recheck.currentUrl !== inspected.currentUrl ||
+    recheck.tag !== inspected.tag ||
+    recheck.inputType !== inspected.inputType ||
+    recheck.visible === false
+  ) {
+    return blockOutcome(
+      ctx,
+      'browser.type',
+      mainHop.origin,
+      'Target input changed, disappeared, or became hidden between approval and injection; aborted fail-closed.'
+    );
+  }
+
+  const secretValue = ctx.resolveSecretRef?.(parsed.data.secretRef);
+  if (!secretValue) {
+    return blockOutcome(ctx, 'browser.type', parsed.data.secretRef, `Vault secretRef '${parsed.data.secretRef}' is not configured.`);
+  }
+
+  try {
+    const typed = await ctx.browser.typeSecret(selCheck.selector, secretValue, parsed.data.frameUrl);
+    if (!typed.ok) {
+      return {
+        ok: false,
+        blocked: false,
+        target: `${mainHop.origin}:${selCheck.selector}`,
+        summary: 'Failed to inject vault secret into target field.',
+        output: JSON.stringify({ ok: false, error: 'Secret injection failed without echoing value.' }),
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      blocked: false,
+      target: `${mainHop.origin}:${selCheck.selector}`,
+      summary: 'Secret injection failed without echoing value.',
+      output: JSON.stringify({ ok: false, error: 'Secret injection error (value suppressed).' }),
+    };
+  }
+
+  return allowOutcome(
+    ctx,
+    'browser.type',
+    `${mainHop.origin} (${selCheck.selector} <- secretRef:${parsed.data.secretRef})`,
+    `Injected vault secretRef '${parsed.data.secretRef}'`,
+    JSON.stringify({ ok: true, selector: selCheck.selector, secretRef: parsed.data.secretRef, masked: true })
+  );
+}
+
+async function handleBrowserScreenshot(ctx: ToolExecutionContext, raw: unknown): Promise<ToolExecutionOutcome> {
+  const parsed = ScreenshotArgs.safeParse(raw);
+  if (!parsed.success) return blockOutcome(ctx, 'browser.screenshot', 'invalid', parsed.error.message);
+
+  const deliverToModel = parsed.data.deliverToModel ?? false;
+  const egressMode = ctx.screenshotEgress ?? 'deny';
+  const modelId = ctx.modelId ?? 'unknown';
+
+  if (deliverToModel) {
+    const egressDecision = evaluateScreenshotEgress(egressMode, modelId, Boolean(ctx.cloudEgressOptedIn));
+    if (!egressDecision.allowedForModel) {
+      return blockOutcome(ctx, 'browser.screenshot', egressMode, egressDecision.reason);
+    }
+  }
+
+  if (!ctx.browser?.captureScreenshot || !ctx.browser?.getCurrentUrl) {
+    return {
+      ok: false,
+      blocked: false,
+      target: 'browser',
+      summary: 'Browser screenshot capture unavailable in CLI mode.',
+      output: JSON.stringify({ ok: false, error: 'Browser screenshot unavailable.' }),
+    };
+  }
+
+  const currentUrl = await ctx.browser.getCurrentUrl();
+  if (!currentUrl || currentUrl === 'about:blank') {
+    return {
+      ok: false,
+      blocked: false,
+      target: 'browser',
+      summary: 'No active page loaded to screenshot.',
+      output: JSON.stringify({ ok: false, error: 'No active page.' }),
+    };
+  }
+
+  const hopCheck = await validateNavigationHop(currentUrl, ctx.engine, ctx.dnsLookup);
+  if (!hopCheck.allowed || !hopCheck.origin) {
+    return blockOutcome(ctx, 'browser.screenshot', currentUrl, hopCheck.reason);
+  }
+
+  if (!ctx.approvalGate) {
+    return blockOutcome(ctx, 'browser.screenshot', hopCheck.origin, 'ApprovalGate required for browser_screenshot; denied fail-closed.');
+  }
+
+  const approval = await ctx.approvalGate.requestApproval({
+    origin: hopCheck.origin,
+    actionClass: 'screenshot',
+    riskClass: 'egress',
+    summary: deliverToModel
+      ? `Capture secret-masked screenshot (${egressMode}) for ${modelId}`
+      : 'Capture local UI-only screenshot handle (zero model egress)',
+  });
+  if (!approval.approved) {
+    return blockOutcome(ctx, 'browser.screenshot', hopCheck.origin, approval.reason);
+  }
+
+  const captured = await ctx.browser.captureScreenshot({ maxWidth: MAX_SCREENSHOT_WIDTH });
+  if (!captured.ok) {
+    return blockOutcome(ctx, 'browser.screenshot', hopCheck.origin, captured.reason);
+  }
+
+  const store = ctx.screenshotStore ?? new EphemeralScreenshotStore();
+  const handle = store.put({
+    mimeType: captured.mimeType,
+    base64: captured.base64,
+    bytes: captured.bytes,
+    origin: captured.origin,
+    maskedSecretCount: captured.maskedSecretCount,
+  });
+
+  const payload = JSON.stringify({
+    ok: true,
+    handleId: handle.id,
+    mimeType: handle.mimeType,
+    bytes: handle.bytes,
+    origin: handle.origin,
+    maskedSecretCount: handle.maskedSecretCount,
+    deliveredToModel: deliverToModel,
+  });
+
+  ctx.ledger.append({
+    actor: 'agent',
+    action: 'browser.screenshot',
+    target: `${handle.origin} (${egressMode}, model=${deliverToModel ? modelId : 'ui-only'})`,
+    decision: 'allow',
+    reason: `Captured handle ${handle.id} (${handle.bytes} bytes, masked=${handle.maskedSecretCount}).`,
+  });
+
+  return {
+    ok: true,
+    blocked: false,
+    target: handle.origin,
+    summary: `Screenshot ${handle.id} (${Math.round(handle.bytes / 1024)} KB, ${handle.maskedSecretCount} fields masked)`,
+    output: payload,
+    imageAttachment: deliverToModel ? { mimeType: handle.mimeType, base64: handle.base64 } : undefined,
+  };
 }
 
 async function handleRunCommand(ctx: ToolExecutionContext, raw: unknown): Promise<ToolExecutionOutcome> {

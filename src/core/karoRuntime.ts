@@ -15,8 +15,12 @@ import type { BrowserDriver } from '@core/agent/toolRegistry';
 import { RouterClient, type LlmChatFn } from '@core/ai/routerClient';
 import { AuditLedger } from '@core/audit/auditLedger';
 import { analyzeSecurityHeaders } from '@core/browser/headerAudit';
+import { fetchWithRedirectGuard, type DnsLookupFn } from '@core/browser/navigationGuard';
+import { EphemeralScreenshotStore } from '@core/browser/screenshotPolicy';
 import { WorktreeManager } from '@core/git/worktreeManager';
+import { ApprovalGate } from '@core/policy/approvalGate';
 import { ScopeEngine } from '@core/scope/scopeEngine';
+import { redactUrl, redactSecrets } from '@core/security/sanitizer';
 
 export function getKaroDir(repoRoot: string): string {
   return path.join(repoRoot, '.karo');
@@ -53,7 +57,12 @@ function saveFindings(repoRoot: string, items: FindingItem[]): void {
 
 export function loadOrCreateScope(
   repoRoot: string,
-  overrides?: Partial<Pick<ScopeConfig, 'engagementName' | 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork'>>
+  overrides?: Partial<
+    Pick<
+      ScopeConfig,
+      'engagementName' | 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork' | 'browserCapability' | 'screenshotEgress'
+    >
+  >
 ): ScopeConfig {
   const scopePath = getScopePath(repoRoot);
   if (fs.existsSync(scopePath) && !overrides) {
@@ -67,6 +76,8 @@ export function loadOrCreateScope(
     allowedTargets: overrides?.allowedTargets ?? [],
     deniedTargets: overrides?.deniedTargets ?? [],
     allowPrivateNetwork: overrides?.allowPrivateNetwork ?? false,
+    browserCapability: overrides?.browserCapability ?? 'read-only',
+    screenshotEgress: overrides?.screenshotEgress ?? 'deny',
     createdAt: new Date().toISOString(),
   });
   fs.mkdirSync(getKaroDir(repoRoot), { recursive: true });
@@ -86,14 +97,18 @@ export class KaroRuntime {
   private engine: ScopeEngine;
   private ledger: AuditLedger;
   private worktrees: WorktreeManager;
+  private approvalGate: ApprovalGate;
+  private screenshotStore = new EphemeralScreenshotStore();
+  private cloudEgressOptedIn = false;
   private findings: FindingItem[];
   private ai = new RouterClient();
 
-  constructor(private readonly repoRoot: string) {
+  constructor(private readonly repoRoot: string, gateOpts?: { nowFn?: () => number; timeoutMs?: number }) {
     this.scope = loadOrCreateScope(repoRoot);
     this.engine = new ScopeEngine(this.scope);
     this.ledger = new AuditLedger(getLedgerPath(repoRoot));
     this.worktrees = new WorktreeManager(repoRoot);
+    this.approvalGate = new ApprovalGate(this.ledger, gateOpts);
     this.findings = loadFindings(repoRoot);
   }
 
@@ -105,9 +120,43 @@ export class KaroRuntime {
     return this.scope;
   }
 
-  updateScope(patch: Partial<Pick<ScopeConfig, 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork' | 'engagementName'>>): ScopeConfig {
+  getApprovalGate(): ApprovalGate {
+    return this.approvalGate;
+  }
+
+  getScreenshotStore(): EphemeralScreenshotStore {
+    return this.screenshotStore;
+  }
+
+  isCloudEgressOptedIn(): boolean {
+    return this.cloudEgressOptedIn;
+  }
+
+  confirmCloudEgress(acceptedWarning: boolean): boolean {
+    this.cloudEgressOptedIn = Boolean(acceptedWarning);
+    this.ledger.append({
+      actor: 'operator',
+      action: 'policy.cloud_egress',
+      target: this.scope.screenshotEgress,
+      decision: this.cloudEgressOptedIn ? 'allow' : 'block',
+      reason: this.cloudEgressOptedIn
+        ? "Operator explicitly confirmed session cloud screenshot egress warning ('page pixels leave this machine')."
+        : 'Operator declined or revoked cloud screenshot egress confirmation.',
+    });
+    return this.cloudEgressOptedIn;
+  }
+
+  updateScope(
+    patch: Partial<
+      Pick<ScopeConfig, 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork' | 'engagementName' | 'browserCapability' | 'screenshotEgress'>
+    >
+  ): ScopeConfig {
+    const prev = this.scope;
     this.scope = saveScopeConfig(this.repoRoot, { ...this.scope, ...patch });
     this.engine = new ScopeEngine(this.scope);
+    if (this.scope.screenshotEgress !== 'cloud-opt-in') {
+      this.cloudEgressOptedIn = false;
+    }
     this.ledger.append({
       actor: 'operator',
       action: 'scope.update',
@@ -115,6 +164,15 @@ export class KaroRuntime {
       decision: 'info',
       reason: 'Updated engagement scope configuration.',
     });
+    if (prev.browserCapability !== this.scope.browserCapability || prev.screenshotEgress !== this.scope.screenshotEgress) {
+      this.ledger.append({
+        actor: 'operator',
+        action: 'policy.browser_update',
+        target: `capability=${this.scope.browserCapability}, egress=${this.scope.screenshotEgress}`,
+        decision: 'info',
+        reason: `Browser policy changed via explicit UI action (prev capability=${prev.browserCapability}, egress=${prev.screenshotEgress}).`,
+      });
+    }
     return this.scope;
   }
 
@@ -141,29 +199,22 @@ export class KaroRuntime {
     return validated;
   }
 
-  /** Safely fetches and inspects headers for a single scope-verified URL (manual redirect, no SSRF). */
-  async fetchAndAuditHeaders(targetUrl: string): Promise<HeaderAuditReport> {
-    const decision = this.engine.isTargetAllowed(targetUrl);
-    this.ledger.append({
-      actor: 'karo',
-      action: 'http.headers',
-      target: targetUrl,
-      decision: decision.allowed ? 'allow' : 'block',
-      reason: decision.reason,
-    });
-    if (!decision.allowed) {
-      throw new Error(`Scope blocked: ${decision.reason}`);
-    }
-    const res = await fetch(targetUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(12_000),
+  /** Safely fetches and inspects headers for a scope-verified URL across manual redirects (max 5 hops, DNS/CIDR verified). */
+  async fetchAndAuditHeaders(
+    targetUrl: string,
+    opts?: { fetchFn?: typeof fetch; dnsLookup?: DnsLookupFn }
+  ): Promise<HeaderAuditReport> {
+    const { response, finalUrl } = await fetchWithRedirectGuard(targetUrl, this.engine, this.ledger, {
+      fetchFn: opts?.fetchFn,
+      dnsLookup: opts?.dnsLookup,
+      maxHops: 5,
+      timeoutMs: 12_000,
     });
     const headerObj: Record<string, string | string[]> = {};
-    res.headers.forEach((v, k) => {
+    response.headers.forEach((v, k) => {
       headerObj[k] = v;
     });
-    return analyzeSecurityHeaders(targetUrl, headerObj, res.status);
+    return analyzeSecurityHeaders(redactUrl(finalUrl), headerObj, response.status);
   }
 
   async runSecurityPrompt(input: {
@@ -174,6 +225,9 @@ export class KaroRuntime {
     apiKey?: string;
     untrustedContext?: { source: string; body: string };
     browser?: BrowserDriver;
+    resolveSecretRef?: (ref: string) => string | undefined;
+    dnsLookup?: DnsLookupFn;
+    fetchFn?: typeof fetch;
     onStep?: (step: AgentStepTrace) => void;
     signal?: AbortSignal;
     chatTurn?: LlmChatFn;
@@ -183,12 +237,13 @@ export class KaroRuntime {
       action: 'ai.prompt',
       target: `${input.model} (${input.accessMode}/${input.effort})`,
       decision: 'allow',
-      reason: input.prompt.slice(0, 140),
+      reason: redactSecrets(input.prompt).slice(0, 140),
     });
 
     const systemPrompt = [
       'You are Karo, an autonomous AppSec & Patch Verification engineer.',
       `Current access mode: ${input.accessMode}.`,
+      `Browser capability: ${this.scope.browserCapability}; screenshot egress: ${this.scope.screenshotEgress}.`,
       `Authorized targets: ${this.scope.allowedTargets.join(', ') || 'none (repo-only)'}.`,
       `Denied targets: ${this.scope.deniedTargets.join(', ') || 'none'}.`,
       'Use scoped tools to inspect files, audit authorized targets, test in isolated worktrees (write_worktree_file), and record verified findings (record_finding).',
@@ -203,10 +258,19 @@ export class KaroRuntime {
         toolCtx: {
           repoRoot: this.repoRoot,
           accessMode: input.accessMode,
+          modelId: input.model,
+          browserCapability: this.scope.browserCapability,
+          screenshotEgress: this.scope.screenshotEgress,
+          cloudEgressOptedIn: this.cloudEgressOptedIn,
           engine: this.engine,
           ledger: this.ledger,
           worktrees: this.worktrees,
-          auditHeaders: (url) => this.fetchAndAuditHeaders(url),
+          approvalGate: this.approvalGate,
+          screenshotStore: this.screenshotStore,
+          resolveSecretRef: input.resolveSecretRef,
+          dnsLookup: input.dnsLookup,
+          fetchFn: input.fetchFn,
+          auditHeaders: (url) => this.fetchAndAuditHeaders(url, { fetchFn: input.fetchFn, dnsLookup: input.dnsLookup }),
           addFinding: (f) => this.addFinding(f),
           browser: input.browser,
           signal: input.signal,

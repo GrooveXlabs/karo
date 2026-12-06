@@ -16,6 +16,8 @@ import {
 } from '@shared/schemas';
 import type { ToolDefinition } from '@core/ai/routerClient';
 import type { AuditLedger } from '@core/audit/auditLedger';
+import { ValidatingEgressProxy } from '@core/network/egressProxy';
+import { formatPlaybooksForAgent } from '@core/playbooks/playbookStore';
 import {
   fetchWithRedirectGuard,
   validateFrameOriginAccess,
@@ -43,13 +45,20 @@ import {
   buildScannerArgs,
   clampScanOptions,
   expandBoundedPorts,
+  isRepoScanner,
   normalizeFfufTarget,
   normalizeNmapTargets,
+  normalizeRepoScanTargets,
   normalizeScanTarget,
+  parseGitleaksJson,
   parseNmapXml,
+  parseOsvJson,
   parseScannerJsonl,
+  parseSemgrepJson,
   sanitizeSeverities,
+  summarizeRepoScanRecords,
   summarizeScanRecords,
+  type RepoScannerId,
   type ScanRecord,
   type ScannerId,
 } from '@core/scanners/scannerPresets';
@@ -128,9 +137,16 @@ export interface ToolExecutionContext {
   scannerBinaries?: ScannerBinaries;
   nucleiTemplatesDir?: string;
   ffufWordlistsDir?: string;
+  semgrepRulesDir?: string;
   toolVersion?: string;
   /** Injection seam for scanner process execution; defaults to the real sandboxed runner. */
   scannerExec?: ScannerExec;
+  onProxyStats?: (summary: {
+    safeUrl: string;
+    allowedCount: number;
+    blockedCount: number;
+    authDeniedCount: number;
+  }) => void;
   verifyFindingPatch?: (input: {
     findingId: string;
     mode: 'baseline' | 'replay';
@@ -348,6 +364,20 @@ export const KARO_TOOLS: ToolDefinition[] = [
       },
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'search_playbooks',
+      description: 'Search read-only verified fix playbooks under .karo/playbooks/verified for proven remediation patterns.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Optional keyword filter.' },
+          maxResults: { type: 'number', description: 'Maximum playbook excerpts to return (1-10, default 5).' },
+        },
+      },
+    },
+  },
 ];
 
 export const KARO_INTERACTIVE_BROWSER_TOOLS: ToolDefinition[] = [
@@ -408,11 +438,15 @@ export const KARO_SCANNER_TOOLS: ToolDefinition[] = [
         type: 'object',
         required: ['scanner', 'targets'],
         properties: {
-          scanner: { type: 'string', enum: ['httpx', 'nuclei', 'ffuf', 'nmap'], description: 'Preset identifier.' },
+          scanner: {
+            type: 'string',
+            enum: ['httpx', 'nuclei', 'ffuf', 'nmap', 'semgrep', 'gitleaks', 'osv'],
+            description: 'Preset identifier.',
+          },
           targets: {
             type: 'array',
             items: { type: 'string' },
-            description: `1-${SCANNER_LIMITS.maxTargets} authorized hosts, IPs, or absolute http(s) URLs (ffuf: 1 URL; nmap: hosts or /28-/32 CIDRs max ${NMAP_LIMITS.maxHosts} hosts).`,
+            description: `1-${SCANNER_LIMITS.maxTargets} authorized URLs/hosts/CIDRs (HTTP/nmap) or repo-contained relative paths (semgrep/gitleaks/osv).`,
           },
           rateLimit: {
             type: 'number',
@@ -527,9 +561,16 @@ const VerifyFindingArgs = z
   })
   .strict();
 
+const SearchPlaybooksArgs = z
+  .object({
+    query: z.string().max(120).optional(),
+    maxResults: z.number().int().min(1).max(10).optional(),
+  })
+  .strict();
+
 const ScanArgs = z
   .object({
-    scanner: z.enum(['httpx', 'nuclei', 'ffuf', 'nmap']),
+    scanner: z.enum(['httpx', 'nuclei', 'ffuf', 'nmap', 'semgrep', 'gitleaks', 'osv']),
     targets: z
       .array(z.string().min(1).max(SCANNER_LIMITS.maxTargetLength))
       .min(1)
@@ -644,6 +685,8 @@ export async function executeScopedTool(
       return handleRecordFinding(ctx, parsedJson);
     case 'verify_finding_patch':
       return handleVerifyFindingPatch(ctx, parsedJson);
+    case 'search_playbooks':
+      return handleSearchPlaybooks(ctx, parsedJson);
     case 'run_scoped_scanner':
       return handleRunScopedScanner(ctx, parsedJson);
     default:
@@ -1509,6 +1552,176 @@ async function handleVerifyFindingPatch(ctx: ToolExecutionContext, raw: unknown)
   };
 }
 
+function handleSearchPlaybooks(ctx: ToolExecutionContext, raw: unknown): ToolExecutionOutcome {
+  const parsed = SearchPlaybooksArgs.safeParse(raw);
+  if (!parsed.success) return blockOutcome(ctx, 'playbook.search', 'invalid', parsed.error.message);
+  const payload = formatPlaybooksForAgent(ctx.repoRoot, parsed.data.query, parsed.data.maxResults ?? 5);
+  return allowOutcome(
+    ctx,
+    'playbook.search',
+    parsed.data.query ?? '*',
+    'Searched verified remediation playbooks.',
+    payload
+  );
+}
+
+interface ProxySummary {
+  safeUrl: string;
+  allowedCount: number;
+  blockedCount: number;
+  authDeniedCount: number;
+}
+
+async function withScopedEgressProxy<T>(
+  ctx: ToolExecutionContext,
+  fn: (proxyEnv: Record<string, string>) => Promise<T>
+): Promise<{ result: T; proxySummary: ProxySummary }> {
+  const proxy = new ValidatingEgressProxy({
+    getEngine: () => ctx.getEngine?.() ?? ctx.engine,
+    ledger: ctx.ledger,
+    dnsLookup: ctx.dnsLookup,
+  });
+  await proxy.start();
+  try {
+    const result = await fn(proxy.proxyEnv());
+    const proxySummary: ProxySummary = { safeUrl: proxy.safeUrl, ...proxy.getStats() };
+    ctx.onProxyStats?.(proxySummary);
+    return { result, proxySummary };
+  } finally {
+    await proxy.close();
+  }
+}
+
+async function runRepoScopedScanner(
+  ctx: ToolExecutionContext,
+  scanner: RepoScannerId,
+  rawTargets: string[],
+  timeoutSec: number,
+  rateLimit: number,
+  severities: ReturnType<typeof sanitizeSeverities>,
+  exec: ScannerExec,
+  binaryPath: string,
+  binarySha256: string,
+  binaryBytes: number
+): Promise<ToolExecutionOutcome> {
+  const norm = normalizeRepoScanTargets(rawTargets, ctx.repoRoot);
+  if (!norm.ok) return blockOutcome(ctx, 'scan.run', scanner, norm.reason);
+
+  let templatesDir: string | undefined;
+  if (scanner === 'semgrep') {
+    templatesDir = ctx.semgrepRulesDir;
+    if (!templatesDir || !path.isAbsolute(templatesDir)) {
+      return blockOutcome(ctx, 'scan.run', 'semgrep', 'semgrep requires an absolute local semgrepRulesDir (no remote rules/telemetry).');
+    }
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(templatesDir);
+    } catch {
+      return blockOutcome(ctx, 'scan.run', 'semgrep', `semgrepRulesDir not found: '${templatesDir}'.`);
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return blockOutcome(ctx, 'scan.run', 'semgrep', `semgrepRulesDir must be a non-symlink directory.`);
+    }
+  }
+
+  const origin = 'workspace://repo-scan';
+  if (!ctx.approvalGate) {
+    return blockOutcome(ctx, 'scan.run', origin, 'ApprovalGate required for repo scanning; denied fail-closed.');
+  }
+  const approval = await ctx.approvalGate.requestApproval({
+    origin,
+    actionClass: 'scan',
+    riskClass: 'scan',
+    summary: `Run ${scanner} against repo path(s): ${norm.targets.map((t) => t.relPath).join(', ')}`,
+  });
+  if (!approval.approved) return blockOutcome(ctx, 'scan.run', origin, approval.reason);
+
+  const runId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const runDir = path.join(ctx.repoRoot, '.karo', 'evidence', 'scans', runId);
+  fs.mkdirSync(runDir, { recursive: true });
+  const repoArgs = norm.targets.map((t) => t.absPath);
+  const osvIsFile = scanner === 'osv' && norm.targets.length === 1 && norm.targets[0]!.isFile;
+  const args = buildScannerArgs(scanner, {
+    targetFile: repoArgs[0]!,
+    rateLimit,
+    timeoutSec,
+    severities,
+    templatesDir,
+    repoTargets: repoArgs,
+    osvIsFile,
+  });
+
+  const version = await exec.probeVersion(binaryPath, scanner);
+  ctx.ledger.append({
+    actor: 'agent',
+    action: 'scan.start',
+    target: origin,
+    decision: 'allow',
+    reason: `runId=${runId} ${scanner} ${version} binarySha256=${binarySha256.slice(0, 16)} paths=${norm.targets.length}`,
+  });
+
+  const result = await exec.run({
+    binaryPath,
+    args,
+    cwd: runDir,
+    timeoutMs: SCANNER_LIMITS.defaultProcessTimeoutMs,
+    signal: ctx.signal,
+  });
+
+  const parsedOutput =
+    scanner === 'semgrep'
+      ? parseSemgrepJson(result.stdout, ctx.repoRoot)
+      : scanner === 'gitleaks'
+        ? parseGitleaksJson(result.stdout, ctx.repoRoot)
+        : parseOsvJson(result.stdout, ctx.repoRoot);
+  const summary = summarizeRepoScanRecords(parsedOutput.records, ctx.repoRoot);
+  const relativeRunDir = path.relative(ctx.repoRoot, runDir).replace(/\\/g, '/');
+
+  fs.writeFileSync(
+    path.join(runDir, 'command.json'),
+    JSON.stringify(
+      {
+        scanner,
+        binaryName: path.basename(binaryPath),
+        binarySha256,
+        binaryBytes,
+        version,
+        paths: norm.targets.map((t) => t.relPath),
+        exitCode: result.exitCode,
+        timedOut: result.timedOut,
+        aborted: result.aborted,
+        outputCapExceeded: result.outputCapExceeded,
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+  fs.writeFileSync(path.join(runDir, 'results.jsonl'), parsedOutput.records.map((r) => r.raw).join('\n'), 'utf8');
+  fs.writeFileSync(path.join(runDir, 'results.json'), JSON.stringify(summary, null, 2), 'utf8');
+  fs.writeFileSync(path.join(runDir, 'stderr.log'), redactSecrets(result.stderr).slice(0, SCANNER_LIMITS.maxStderrBytes), 'utf8');
+
+  const failReason = result.spawnError
+    ? `spawn error: ${result.spawnError}`
+    : result.timedOut
+      ? 'process timed out and was killed'
+      : result.aborted
+        ? 'process aborted by operator'
+        : result.outputCapExceeded
+          ? 'output cap exceeded and process was killed'
+          : undefined;
+  if (failReason) {
+    return { ok: false, blocked: false, target: origin, summary: failReason, output: JSON.stringify({ ok: false, error: failReason, runId, evidence: relativeRunDir }) };
+  }
+  return allowOutcome(
+    ctx,
+    'scan.run',
+    origin,
+    `${scanner} run ${runId}: ${summary.results.length} contained repo finding(s)`,
+    JSON.stringify({ ok: true, scanner, version, runId, evidence: relativeRunDir, results: summary.results, outOfScopeCount: summary.outOfScopeCount, omittedCount: summary.omittedCount })
+  );
+}
+
 function resolveContainedWordlist(
   wordlistsDir: string | undefined,
   rawWordlist: string
@@ -1607,6 +1820,21 @@ async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): 
   const opts = clampScanOptions(parsed.data);
   const severities = sanitizeSeverities(parsed.data.severities);
 
+  if (isRepoScanner(scanner)) {
+    return runRepoScopedScanner(
+      ctx,
+      scanner,
+      parsed.data.targets,
+      opts.timeoutSec,
+      opts.rateLimit,
+      severities,
+      exec,
+      binary.binary.path,
+      binary.binary.sha256,
+      binary.binary.bytes
+    );
+  }
+
   // Branch A: ffuf single-URL non-redirect directory fuzzing preset
   if (scanner === 'ffuf') {
     if (parsed.data.targets.length !== 1) {
@@ -1659,16 +1887,19 @@ async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): 
       decision: 'allow',
       reason: `runId=${runId} ffuf ${version} binarySha256=${binary.binary.sha256.slice(0, 16)} words=${wl.lines}`,
     });
-    const result = await exec.run({
-      binaryPath: binary.binary.path,
-      args,
-      cwd: runDir,
-      timeoutMs: SCANNER_LIMITS.defaultProcessTimeoutMs,
-      signal: ctx.signal,
-    });
+    const { result, proxySummary } = await withScopedEgressProxy(ctx, (proxyEnv) =>
+      exec.run({
+        binaryPath: binary.binary.path,
+        args,
+        cwd: runDir,
+        timeoutMs: SCANNER_LIMITS.defaultProcessTimeoutMs,
+        extraEnv: proxyEnv,
+        signal: ctx.signal,
+      })
+    );
     const parsedOutput = parseScannerJsonl(result.stdout);
     const summary = summarizeScanRecords(parsedOutput.records, liveEngine);
-    fs.writeFileSync(path.join(runDir, 'command.json'), JSON.stringify({ scanner, version, binarySha256: binary.binary.sha256, wordlistLines: wl.lines, exitCode: result.exitCode, timedOut: result.timedOut, aborted: result.aborted, outputCapExceeded: result.outputCapExceeded }, null, 2), 'utf8');
+    fs.writeFileSync(path.join(runDir, 'command.json'), JSON.stringify({ scanner, version, binarySha256: binary.binary.sha256, wordlistLines: wl.lines, proxy: proxySummary, exitCode: result.exitCode, timedOut: result.timedOut, aborted: result.aborted, outputCapExceeded: result.outputCapExceeded }, null, 2), 'utf8');
     fs.writeFileSync(path.join(runDir, 'results.jsonl'), parsedOutput.records.map((record) => record.raw).join('\n'), 'utf8');
     fs.writeFileSync(path.join(runDir, 'results.json'), JSON.stringify(summary, null, 2), 'utf8');
     fs.writeFileSync(path.join(runDir, 'stderr.log'), redactSecrets(result.stderr).slice(0, SCANNER_LIMITS.maxStderrBytes), 'utf8');
@@ -1691,7 +1922,7 @@ async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): 
       'scan.run',
       origin,
       `ffuf run ${runId}: ${summary.results.length} in-scope result(s), ${summary.outOfScopeCount} withheld`,
-      JSON.stringify({ ok: true, scanner, runId, results: summary.results, outOfScopeCount: summary.outOfScopeCount })
+      JSON.stringify({ ok: true, scanner, runId, proxy: proxySummary, results: summary.results, outOfScopeCount: summary.outOfScopeCount })
     );
   }
 
@@ -1942,13 +2173,16 @@ async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): 
     reason: `runId=${runId} ${scanner} ${version} binarySha256=${binary.binary.sha256.slice(0, 16)} targets=${normalized.length} rate=${opts.rateLimit}/s timeout=${opts.timeoutSec}s`,
   });
 
-  const result = await exec.run({
-    binaryPath: binary.binary.path,
-    args,
-    cwd: runDir,
-    timeoutMs: SCANNER_LIMITS.defaultProcessTimeoutMs,
-    signal: ctx.signal,
-  });
+  const { result, proxySummary } = await withScopedEgressProxy(ctx, (proxyEnv) =>
+    exec.run({
+      binaryPath: binary.binary.path,
+      args,
+      cwd: runDir,
+      timeoutMs: SCANNER_LIMITS.defaultProcessTimeoutMs,
+      extraEnv: proxyEnv,
+      signal: ctx.signal,
+    })
+  );
 
   const parsedOutput = parseScannerJsonl(result.stdout);
   const summary = summarizeScanRecords(parsedOutput.records, liveEngine);
@@ -1963,6 +2197,7 @@ async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): 
     binarySha256: binary.binary.sha256,
     binaryBytes: binary.binary.bytes,
     version,
+    proxy: proxySummary,
     rateLimit: opts.rateLimit,
     timeoutSec: opts.timeoutSec,
     severities: scanner === 'nuclei' ? severities : undefined,
@@ -2032,6 +2267,7 @@ async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): 
       binarySha256Prefix: binary.binary.sha256.slice(0, 16),
       runId,
       evidence: relativeRunDir,
+      proxy: proxySummary,
       exitCode: result.exitCode,
       durationMs: result.durationMs,
       targets: normalized.length,

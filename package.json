@@ -1,6 +1,6 @@
 {
   "name": "karo",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Karo — Open-Core Autonomous AppSec, Scope-Locked Browser & Patch Verification Studio",
   "private": true,
   "license": "Apache-2.0",

@@ -14,7 +14,14 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { KARO_MODELS, type BrowserPolicyState, type EvidenceExportResult } from '@shared/ipc';
+import {
+  KARO_MODELS,
+  type BrowserPolicyState,
+  type EgressProxySummary,
+  type EvidenceExportResult,
+  type PlaybookStats,
+  type StorageStatus,
+} from '@shared/ipc';
 import type {
   AccessMode,
   AgentStepTrace,
@@ -92,8 +99,15 @@ export default function App() {
   const [scopeNucleiPath, setScopeNucleiPath] = useState('');
   const [scopeFfufPath, setScopeFfufPath] = useState('');
   const [scopeNmapPath, setScopeNmapPath] = useState('');
+  const [scopeSemgrepPath, setScopeSemgrepPath] = useState('');
+  const [scopeGitleaksPath, setScopeGitleaksPath] = useState('');
+  const [scopeOsvPath, setScopeOsvPath] = useState('');
   const [scopeTemplatesDir, setScopeTemplatesDir] = useState('');
   const [scopeWordlistsDir, setScopeWordlistsDir] = useState('');
+  const [scopeSemgrepRulesDir, setScopeSemgrepRulesDir] = useState('');
+  const [storageStatus, setStorageStatus] = useState<StorageStatus | null>(null);
+  const [playbookStats, setPlaybookStats] = useState<PlaybookStats | null>(null);
+  const [lastProxyStats, setLastProxyStats] = useState<EgressProxySummary | null>(null);
   const [evidenceStatus, setEvidenceStatus] = useState<EvidenceExportResult | null>(null);
   const [browserPolicy, setBrowserPolicy] = useState<BrowserPolicyState | null>(null);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalPrompt[]>([]);
@@ -116,8 +130,15 @@ export default function App() {
     setScopeNucleiPath(s.scope.scannerBinaries?.nuclei ?? '');
     setScopeFfufPath(s.scope.scannerBinaries?.ffuf ?? '');
     setScopeNmapPath(s.scope.scannerBinaries?.nmap ?? '');
+    setScopeSemgrepPath(s.scope.scannerBinaries?.semgrep ?? '');
+    setScopeGitleaksPath(s.scope.scannerBinaries?.gitleaks ?? '');
+    setScopeOsvPath(s.scope.scannerBinaries?.osv ?? '');
     setScopeTemplatesDir(s.scope.nucleiTemplatesDir ?? '');
     setScopeWordlistsDir(s.scope.ffufWordlistsDir ?? '');
+    setScopeSemgrepRulesDir(s.scope.semgrepRulesDir ?? '');
+    setStorageStatus(s.storageStatus ?? null);
+    setPlaybookStats(s.playbookStats ?? null);
+    setLastProxyStats(s.lastProxyStats ?? null);
     setBrowserPolicy(s.browserPolicy);
     setHasVaultKey(s.hasVaultKey);
     setLedgerStatus({ valid: s.ledgerValid, count: s.ledgerCount });
@@ -303,11 +324,22 @@ export default function App() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-    const scannerBinaries: { httpx?: string; nuclei?: string; ffuf?: string; nmap?: string } = {};
+    const scannerBinaries: {
+      httpx?: string;
+      nuclei?: string;
+      ffuf?: string;
+      nmap?: string;
+      semgrep?: string;
+      gitleaks?: string;
+      osv?: string;
+    } = {};
     if (scopeHttpxPath.trim().length >= 3) scannerBinaries.httpx = scopeHttpxPath.trim();
     if (scopeNucleiPath.trim().length >= 3) scannerBinaries.nuclei = scopeNucleiPath.trim();
     if (scopeFfufPath.trim().length >= 3) scannerBinaries.ffuf = scopeFfufPath.trim();
     if (scopeNmapPath.trim().length >= 3) scannerBinaries.nmap = scopeNmapPath.trim();
+    if (scopeSemgrepPath.trim().length >= 3) scannerBinaries.semgrep = scopeSemgrepPath.trim();
+    if (scopeGitleaksPath.trim().length >= 3) scannerBinaries.gitleaks = scopeGitleaksPath.trim();
+    if (scopeOsvPath.trim().length >= 3) scannerBinaries.osv = scopeOsvPath.trim();
     await window.karoApi.saveScope({
       allowedTargets: parseList(scopeAllowedInput),
       deniedTargets: parseList(scopeDeniedInput),
@@ -318,6 +350,7 @@ export default function App() {
       scannerBinaries,
       nucleiTemplatesDir: scopeTemplatesDir.trim().length >= 3 ? scopeTemplatesDir.trim() : undefined,
       ffufWordlistsDir: scopeWordlistsDir.trim().length >= 3 ? scopeWordlistsDir.trim() : undefined,
+      semgrepRulesDir: scopeSemgrepRulesDir.trim().length >= 3 ? scopeSemgrepRulesDir.trim() : undefined,
     });
     setShowScopeModal(false);
     await refreshState();
@@ -953,6 +986,11 @@ export default function App() {
           <span>Browser: {browserPolicy?.browserCapability ?? scope?.browserCapability ?? 'read-only'}</span>
           <span>Egress: {browserPolicy?.screenshotEgress ?? scope?.screenshotEgress ?? 'deny'}</span>
           <span>Scanners: {scope?.scannerMode ?? 'off'}</span>
+          <span>SQLite: {storageStatus?.sqliteWal ? 'WAL' : 'ready'}</span>
+          <span>Playbooks: {playbookStats?.verifiedCount ?? 0}v/{playbookStats?.regressionCount ?? 0}r</span>
+          {lastProxyStats && (
+            <span>Proxy: {lastProxyStats.allowedCount}a/{lastProxyStats.blockedCount}b</span>
+          )}
         </div>
         <span>Zero-Markup Engine · AIRouter / Ollama</span>
       </footer>
@@ -960,7 +998,7 @@ export default function App() {
       {/* Scope Modal */}
       {showScopeModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-md rounded border border-white/[0.12] bg-[#0F0F12] p-4">
+          <div className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded border border-white/[0.12] bg-[#0F0F12] p-4">
             <h2 className="mb-3 font-mono text-sm font-semibold text-white">Engagement Scope Policy</h2>
             <label className="mb-1 block font-mono text-[11px] text-zinc-400">
               Allowed Targets (comma-separated domains, *.subdomains, or CIDR)
@@ -1025,12 +1063,12 @@ export default function App() {
                   className="rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[11px] text-white"
                 >
                   <option value="off">off (default)</option>
-                  <option value="presets">presets (httpx, nuclei, ffuf, nmap)</option>
+                  <option value="presets">presets (httpx, nuclei, ffuf, nmap, semgrep, gitleaks, osv)</option>
                 </select>
               </div>
               {scopeScannerMode === 'presets' && (
                 <div className="space-y-2 rounded border border-white/[0.06] bg-[#08080A]/60 p-2">
-                  <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Scanner Binaries (absolute paths)</div>
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">HTTP / Network Scanner Binaries</div>
                   <input
                     aria-label="httpx binary path"
                     value={scopeHttpxPath}
@@ -1059,7 +1097,29 @@ export default function App() {
                     placeholder="Absolute nmap binary path (e.g. C:\Program Files (x86)\Nmap\nmap.exe)"
                     className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
                   />
-                  <div className="pt-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Templates & Wordlists (local offline dirs)</div>
+                  <div className="pt-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">SAST / Secret / CVE Scanner Binaries</div>
+                  <input
+                    aria-label="semgrep binary path"
+                    value={scopeSemgrepPath}
+                    onChange={(e) => setScopeSemgrepPath(e.target.value)}
+                    placeholder="Absolute semgrep binary path"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
+                  <input
+                    aria-label="gitleaks binary path"
+                    value={scopeGitleaksPath}
+                    onChange={(e) => setScopeGitleaksPath(e.target.value)}
+                    placeholder="Absolute gitleaks binary path"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
+                  <input
+                    aria-label="osv-scanner binary path"
+                    value={scopeOsvPath}
+                    onChange={(e) => setScopeOsvPath(e.target.value)}
+                    placeholder="Absolute osv-scanner binary path"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
+                  <div className="pt-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Templates, Rules & Wordlists (offline dirs)</div>
                   <input
                     aria-label="nuclei templates directory"
                     value={scopeTemplatesDir}
@@ -1074,8 +1134,15 @@ export default function App() {
                     placeholder="Absolute local ffuf wordlists directory"
                     className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
                   />
+                  <input
+                    aria-label="semgrep rules directory"
+                    value={scopeSemgrepRulesDir}
+                    onChange={(e) => setScopeSemgrepRulesDir(e.target.value)}
+                    placeholder="Absolute local semgrep rules directory"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
                   <div className="font-mono text-[9px] text-zinc-500">
-                    Note: external HTTPS scanners validate DNS before launch but retain residual connect-time DNS-rebind risk without an egress proxy; nmap uses -n with pre-resolved IPs.
+                    HTTP scanners (httpx, nuclei, ffuf) route via Karo's ephemeral connect-time HTTP/CONNECT proxy enforcing DNS/CIDR/IP pinning (no MITM CA). nmap uses -n with pre-resolved IPs.
                   </div>
                 </div>
               )}

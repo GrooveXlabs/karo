@@ -37,9 +37,10 @@ Usage:
   karo scope show [--repo <dir>]
   karo scope check <urlOrTarget> [--repo <dir>]
   karo scope scanners [--mode off|presets] [--httpx <abs.exe>] [--nuclei <abs.exe>] [--ffuf <abs.exe>] [--nmap <abs.exe>]
-                      [--templates <absDir>] [--wordlists <absDir>] [--repo <dir>]
-  karo scan <httpx|nuclei|ffuf|nmap> <target> [--target <target>]... [--rate <1-30>] [--timeout <5-60>]
-             [--severity info,low,medium,high,critical] [--wordlist <name>] [--ports <ports>] --confirm [--repo <dir>]
+                      [--semgrep <abs.exe>] [--gitleaks <abs.exe>] [--osv <abs.exe>]
+                      [--templates <absDir>] [--wordlists <absDir>] [--semgrep-rules <absDir>] [--repo <dir>]
+  karo scan <httpx|nuclei|ffuf|nmap|semgrep|gitleaks|osv> <targetOrPath> [--target <target>]... [--rate <1-30>]
+             [--timeout <5-60>] [--severity info,low,medium,high,critical] [--wordlist <name>] [--ports <ports>] --confirm [--repo <dir>]
   karo verify <finding-id> [--mode baseline|replay] [--worktree <slug>] [--access-mode read-only|workspace|full]
               [--confirm] [--json] [--repo <dir>]  (exits: 0=verified, 1=error/failed check, 2=blocked/regression)
   karo headers <url> [--repo <dir>]
@@ -122,6 +123,9 @@ async function main(): Promise<void> {
         ['--nuclei', 'nuclei'],
         ['--ffuf', 'ffuf'],
         ['--nmap', 'nmap'],
+        ['--semgrep', 'semgrep'],
+        ['--gitleaks', 'gitleaks'],
+        ['--osv', 'osv'],
       ] as const) {
         const value = getFlag(argv, flag);
         if (value === undefined) continue;
@@ -151,15 +155,22 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         return;
       }
+      const semgrepRules = getFlag(argv, '--semgrep-rules');
+      if (semgrepRules !== undefined && !path.isAbsolute(semgrepRules)) {
+        console.error('[karo] --semgrep-rules must be an absolute path to a local Semgrep rules directory.');
+        process.exitCode = 1;
+        return;
+      }
       rt.updateScope({
         ...(mode !== undefined ? { scannerMode: mode } : {}),
         ...(changed ? { scannerBinaries: binaries } : {}),
         ...(templates !== undefined ? { nucleiTemplatesDir: templates } : {}),
         ...(wordlists !== undefined ? { ffufWordlistsDir: wordlists } : {}),
+        ...(semgrepRules !== undefined ? { semgrepRulesDir: semgrepRules } : {}),
       });
       const updated = rt.getScope();
       const probedVersions: Record<string, string> = {};
-      for (const s of ['httpx', 'nuclei', 'ffuf', 'nmap'] as const) {
+      for (const s of ['httpx', 'nuclei', 'ffuf', 'nmap', 'semgrep', 'gitleaks', 'osv'] as const) {
         const binPath = updated.scannerBinaries[s];
         if (binPath) probedVersions[s] = await probeScannerVersion(binPath, s);
       }
@@ -171,6 +182,7 @@ async function main(): Promise<void> {
             scannerVersions: probedVersions,
             nucleiTemplatesDir: updated.nucleiTemplatesDir,
             ffufWordlistsDir: updated.ffufWordlistsDir,
+            semgrepRulesDir: updated.semgrepRulesDir,
           },
           null,
           2

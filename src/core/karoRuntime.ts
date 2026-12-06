@@ -28,13 +28,19 @@ import { ScopeEngine } from '@core/scope/scopeEngine';
 import { redactUrl, redactSecrets } from '@core/security/sanitizer';
 import { KARO_VERSION } from '@shared/version';
 import type { NucleiSeverity, ScannerId } from '@core/scanners/scannerPresets';
+import { getFindingsPath, withFindingVerifyLock } from '@core/agent/findingsStore';
 import {
-  getFindingsPath,
-  loadFindings,
-  saveFindingsAtomic,
-  withFindingVerifyLock,
-} from '@core/agent/findingsStore';
+  getStorageStatus,
+  loadFindingsSqlite,
+  saveFindingsSqlite,
+} from '@core/agent/findingsSqliteStore';
+import {
+  appendRegressionTrace,
+  getPlaybookStats,
+  promoteVerifiedPlaybook,
+} from '@core/playbooks/playbookStore';
 import { executeFindingVerification, type VerifyFindingOutcome } from '@core/verify/verifyRunner';
+import type { EgressProxySummary, PlaybookStats, StorageStatus } from '@shared/ipc';
 
 export { getFindingsPath };
 
@@ -98,6 +104,7 @@ export class KaroRuntime {
   private screenshotStore = new EphemeralScreenshotStore();
   private cloudEgressOptedIn = false;
   private findings: FindingItem[];
+  private lastProxyStats: EgressProxySummary | null = null;
   private ai = new RouterClient();
 
   constructor(private readonly repoRoot: string, gateOpts?: { nowFn?: () => number; timeoutMs?: number }) {
@@ -106,7 +113,19 @@ export class KaroRuntime {
     this.ledger = new AuditLedger(getLedgerPath(repoRoot));
     this.worktrees = new WorktreeManager(repoRoot);
     this.approvalGate = new ApprovalGate(this.ledger, gateOpts);
-    this.findings = loadFindings(repoRoot);
+    this.findings = loadFindingsSqlite(repoRoot);
+  }
+
+  getStorageStatus(): StorageStatus {
+    return getStorageStatus(this.repoRoot);
+  }
+
+  getPlaybookStats(): PlaybookStats {
+    return getPlaybookStats(this.repoRoot);
+  }
+
+  getLastProxyStats(): EgressProxySummary | null {
+    return this.lastProxyStats;
   }
 
   getRepoRoot(): string {
@@ -157,6 +176,7 @@ export class KaroRuntime {
         | 'scannerBinaries'
         | 'nucleiTemplatesDir'
         | 'ffufWordlistsDir'
+        | 'semgrepRulesDir'
       >
     >
   ): ScopeConfig {
@@ -213,7 +233,7 @@ export class KaroRuntime {
   addFinding(finding: FindingItem): FindingItem {
     const validated = FindingItemSchema.parse(finding);
     this.findings.unshift(validated);
-    saveFindingsAtomic(this.repoRoot, this.findings);
+    saveFindingsSqlite(this.repoRoot, this.findings);
     return validated;
   }
 
@@ -265,7 +285,11 @@ export class KaroRuntime {
 
       if (!outcome.blocked) {
         this.findings[idx] = outcome.finding;
-        saveFindingsAtomic(this.repoRoot, this.findings);
+        saveFindingsSqlite(this.repoRoot, this.findings);
+        if (outcome.record) {
+          promoteVerifiedPlaybook(this.repoRoot, outcome.finding, outcome.record);
+          appendRegressionTrace(this.repoRoot, outcome.finding, outcome.record);
+        }
       }
       return outcome;
     });
@@ -284,7 +308,7 @@ export class KaroRuntime {
       return f;
     });
     if (changed) {
-      saveFindingsAtomic(this.repoRoot, this.findings);
+      saveFindingsSqlite(this.repoRoot, this.findings);
       this.ledger.append({
         actor: 'system',
         action: 'verify.patch_linked',
@@ -323,6 +347,10 @@ export class KaroRuntime {
       scannerBinaries: this.scope.scannerBinaries,
       nucleiTemplatesDir: this.scope.nucleiTemplatesDir,
       ffufWordlistsDir: this.scope.ffufWordlistsDir,
+      semgrepRulesDir: this.scope.semgrepRulesDir,
+      onProxyStats: (stats) => {
+        this.lastProxyStats = stats;
+      },
       toolVersion: KARO_VERSION,
       signal: input.signal,
     };
@@ -386,7 +414,7 @@ export class KaroRuntime {
       'You are Karo, an autonomous AppSec & Patch Verification engineer.',
       `Current access mode: ${input.accessMode}.`,
       `Browser capability: ${this.scope.browserCapability}; screenshot egress: ${this.scope.screenshotEgress}.`,
-      `Scoped scanners: ${this.scope.scannerMode === 'presets' ? 'presets enabled (httpx, nuclei, ffuf, nmap; fixed argv, scope revalidated, approval required per run)' : 'disabled'}.`,
+      `Scoped scanners: ${this.scope.scannerMode === 'presets' ? 'presets enabled (httpx, nuclei, ffuf, nmap, semgrep, gitleaks, osv; fixed argv, scope revalidated, connect-time egress proxy, approval required per run)' : 'disabled'}.`,
       `Authorized targets: ${this.scope.allowedTargets.join(', ') || 'none (repo-only)'}.`,
       `Denied targets: ${this.scope.deniedTargets.join(', ') || 'none'}.`,
       'Use scoped tools to inspect files, audit authorized targets, test in isolated worktrees (write_worktree_file), and record verified findings (record_finding).',
@@ -415,6 +443,10 @@ export class KaroRuntime {
           scannerBinaries: this.scope.scannerBinaries,
           nucleiTemplatesDir: this.scope.nucleiTemplatesDir,
           ffufWordlistsDir: this.scope.ffufWordlistsDir,
+          semgrepRulesDir: this.scope.semgrepRulesDir,
+          onProxyStats: (stats) => {
+            this.lastProxyStats = stats;
+          },
           verifyFindingPatch: (opts) => this.verifyFindingPatch(opts),
           markFindingsPatchedForWorktree: (slug) => this.markFindingsPatchedForWorktree(slug),
           toolVersion: KARO_VERSION,

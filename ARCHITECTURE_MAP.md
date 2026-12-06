@@ -13,8 +13,11 @@ Karo separates **pure domain security logic** from **Electron OS/UI bindings** s
    - `audit/auditLedger.ts`: Append-only SHA-256 hash-chained `.karo/audit.jsonl` writer and integrity verifier (`verifyAuditLedger`).
    - `browser/headerAudit.ts`: Passive HTTP header & `Set-Cookie` security analyzer (`CSP`, `HSTS`, `X-Frame-Options`, `nosniff`, `Referrer-Policy`, `CORS`, `HttpOnly/Secure/SameSite`).
    - `git/worktreeManager.ts`: Isolated `git worktree` creation, diff retrieval, and clean teardown using `execFile` (`shell: false`).
-   - `scanners/scannerPresets.ts`: Pure preset logic — target normalization, rate/timeout clamping, fixed argv construction, JSONL parsing with a field whitelist, and scope-filtered summaries.
-   - `scanners/scannerRunner.ts`: Absolute-path binary resolution + SHA-256 hashing, capped stdout/stderr, wall-clock timeout, abort support, and Windows process-tree kill.
+   - `scanners/scannerPresets.ts`: Pure preset logic — target normalization (`httpx`/`nuclei`/`ffuf`/`nmap`/`semgrep`/`gitleaks`/`osv`), rate/timeout/port clamping, fixed argv construction, secret-scrubbed JSON/XML parsing, and scope-filtered summaries.
+   - `scanners/scannerRunner.ts`: Absolute-path binary resolution + SHA-256 hashing, isolated environment (`extraEnv` without overwriting sandboxed dirs), capped stdout/stderr, wall-clock timeout, abort support, and Windows process-tree kill.
+   - `network/egressProxy.ts`: Ephemeral `127.0.0.1` connect-time HTTP/CONNECT proxy with per-run timing-safe auth token, hop DNS/CIDR validation, and IP pinning (no MITM root CA).
+   - `agent/findingsSqliteStore.ts`: Transactional `node:sqlite` WAL findings & verification store with automatic `0.1.0`-`0.1.3` `.karo/findings.json` migration and mirror writes.
+   - `playbooks/playbookStore.ts`: Fail-closed `.karo/playbooks/` verified-fix promotion and regression trace logger (`search_playbooks` read-only tool).
    - `evidence/evidenceBundle.ts`: SHA-256 file manifests, Ed25519 signing, audit-chain verification, script-free HTML/Markdown reports, and independent bundle verification with key pinning.
    - `ai/routerClient.ts`: OpenAI-compatible client restricted to HTTPS allowlisted hosts (`https://api.airouter.in/v1` or loopback `http://127.0.0.1:11434/v1` Ollama) with `redirect: 'error'` and key redaction.
 3. **`src/cli/` — Headless CLI (`karo`)**

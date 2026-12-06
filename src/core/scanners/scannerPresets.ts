@@ -7,11 +7,19 @@
  * output is parsed into a strict whitelist of fields so raw HTTP response bodies never reach the
  * LLM. Everything here is pure (no fs, no spawn) so it can be unit-tested deterministically.
  */
-import type { ScopeEngine } from '@core/scope/scopeEngine';
+import fs from 'node:fs';
+import { checkDirectoryContainment, type ScopeEngine } from '@core/scope/scopeEngine';
 import { redactSecrets, redactUrl } from '@core/security/sanitizer';
 
-export const SCANNER_IDS = ['httpx', 'nuclei', 'ffuf', 'nmap'] as const;
+export const SCANNER_IDS = ['httpx', 'nuclei', 'ffuf', 'nmap', 'semgrep', 'gitleaks', 'osv'] as const;
 export type ScannerId = (typeof SCANNER_IDS)[number];
+
+export const REPO_SCANNER_IDS = ['semgrep', 'gitleaks', 'osv'] as const;
+export type RepoScannerId = (typeof REPO_SCANNER_IDS)[number];
+
+export function isRepoScanner(value: unknown): value is RepoScannerId {
+  return value === 'semgrep' || value === 'gitleaks' || value === 'osv';
+}
 
 export const FFUF_LIMITS = {
   maxRateLimit: 20,
@@ -47,7 +55,58 @@ export const SCANNER_LIMITS = {
 } as const;
 
 export function isScannerId(value: unknown): value is ScannerId {
-  return value === 'httpx' || value === 'nuclei' || value === 'ffuf' || value === 'nmap';
+  return (
+    value === 'httpx' ||
+    value === 'nuclei' ||
+    value === 'ffuf' ||
+    value === 'nmap' ||
+    value === 'semgrep' ||
+    value === 'gitleaks' ||
+    value === 'osv'
+  );
+}
+
+/** Validates repo-relative scan paths strictly inside repoRoot (no flags, schemes, or symlinks). */
+export function normalizeRepoScanTargets(
+  rawTargets: string[],
+  repoRoot: string
+): { ok: true; targets: Array<{ relPath: string; absPath: string; isFile: boolean }> } | { ok: false; reason: string } {
+  const out: Array<{ relPath: string; absPath: string; isFile: boolean }> = [];
+  const seen = new Set<string>();
+  for (const raw of rawTargets) {
+    const trimmed = raw.trim();
+    if (!trimmed || /[\0\r\n\t]/.test(trimmed)) {
+      return { ok: false, reason: 'Empty or control-character repo target rejected.' };
+    }
+    if (trimmed.startsWith('-')) {
+      return { ok: false, reason: `Flag-like repo target '${trimmed}' rejected.` };
+    }
+    if (trimmed.includes('://')) {
+      return { ok: false, reason: `URL scheme not allowed in repo scanner target '${trimmed}'.` };
+    }
+    const containment = checkDirectoryContainment(repoRoot, trimmed);
+    if (!containment.allowed || !containment.normalizedTarget) {
+      return { ok: false, reason: containment.reason };
+    }
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(containment.normalizedTarget);
+    } catch {
+      return { ok: false, reason: `Repo scan target not found: '${trimmed}'.` };
+    }
+    if (st.isSymbolicLink() || (!st.isFile() && !st.isDirectory())) {
+      return { ok: false, reason: `Symlink or non-file/dir target rejected: '${trimmed}'.` };
+    }
+    const rel = trimmed.replace(/\\/g, '/');
+    if (!seen.has(containment.normalizedTarget)) {
+      seen.add(containment.normalizedTarget);
+      out.push({ relPath: rel, absPath: containment.normalizedTarget, isFile: st.isFile() });
+    }
+  }
+  if (out.length === 0) {
+    return { ok: false, reason: 'At least one contained repository target is required.' };
+  }
+  return { ok: true, targets: out };
 }
 
 /** Ensures ffuf FUZZ placeholder is strictly in path/query, never scheme/host/port. */
@@ -198,10 +257,14 @@ export interface ScannerLaunchContext {
   rateLimit: number;
   timeoutSec: number;
   severities: readonly NucleiSeverity[];
-  /** Required for nuclei templates dir, ffuf wordlist file path, or nmap bounded port spec. */
+  /** Required for nuclei templates dir, ffuf wordlist file path, semgrep rules dir, or nmap bounded port spec. */
   templatesDir?: string;
   /** Pass -6 for IPv6-only nmap invocations (never mixed with IPv4). */
   nmapIpv6?: boolean;
+  /** Contained repository targets for semgrep / gitleaks / osv. */
+  repoTargets?: string[];
+  /** Pass --lockfile for single-file osv-scanner runs vs -r for directories. */
+  osvIsFile?: boolean;
 }
 
 /**
@@ -263,6 +326,34 @@ export function buildScannerArgs(scanner: ScannerId, ctx: ScannerLaunchContext):
     }
     args.push('-iL', ctx.targetFile);
     return args;
+  }
+
+  if (scanner === 'semgrep') {
+    if (!ctx.templatesDir) {
+      throw new Error('semgrep preset requires an operator-configured local semgrepRulesDir.');
+    }
+    return [
+      'scan',
+      '--json',
+      '--metrics=off',
+      '--disable-version-check',
+      '--timeout',
+      String(ctx.timeoutSec),
+      '--config',
+      ctx.templatesDir,
+      '--',
+      ...(ctx.repoTargets?.length ? ctx.repoTargets : [ctx.targetFile]),
+    ];
+  }
+
+  if (scanner === 'gitleaks') {
+    const src = ctx.repoTargets?.[0] ?? ctx.targetFile;
+    return ['detect', '--source', src, '--no-git', '--redact', '--report-format', 'json', '--report-path', '-', '--exit-code', '0'];
+  }
+
+  if (scanner === 'osv') {
+    const target = ctx.repoTargets?.[0] ?? ctx.targetFile;
+    return ['--format', 'json', ctx.osvIsFile ? '--lockfile' : '-r', target];
   }
 
   if (!ctx.templatesDir) {
@@ -492,4 +583,180 @@ export function parseNmapXml(xml: string, ipToHostMap?: Map<string, string>): Sc
     }
   }
   return records;
+}
+
+/** Parses Semgrep --json output into redacted ScanRecord entries. */
+export function parseSemgrepJson(stdout: string, repoRoot: string): ParsedScanOutput {
+  if (!stdout.trim()) return { records: [], parseErrors: 0, truncated: false };
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(stdout) as Record<string, unknown>;
+  } catch {
+    return { records: [], parseErrors: 1, truncated: false };
+  }
+  const results = Array.isArray(parsed.results) ? parsed.results : [];
+  const records: ScanRecord[] = [];
+  let truncated = false;
+  for (const rawItem of results) {
+    if (records.length >= SCANNER_LIMITS.maxResultLines) {
+      truncated = true;
+      break;
+    }
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<string, unknown>;
+    const rawPath = asString(item.path) ?? 'repo';
+    const rel = pathPosixRelative(repoRoot, rawPath);
+    const extra = (item.extra && typeof item.extra === 'object' ? item.extra : {}) as Record<string, unknown>;
+    const start = (item.start && typeof item.start === 'object' ? item.start : {}) as Record<string, unknown>;
+    const line = asNumber(start.line);
+    const ruleId = clip(asString(item.check_id), 120);
+    const sev = clip(asString(extra.severity)?.toLowerCase(), 20);
+    const msg = clip(redactSecrets(asString(extra.message) ?? ruleId ?? 'Semgrep finding'), 180);
+    const loc = line !== undefined ? `${rel}:${line}` : rel;
+    const summaryObj = { path: rel, line, ruleId, severity: sev, message: msg };
+    records.push({
+      host: clip(loc, 200),
+      templateId: ruleId,
+      severity: sev,
+      title: msg,
+      raw: redactSecrets(JSON.stringify(summaryObj)),
+    });
+  }
+  return { records, parseErrors: 0, truncated };
+}
+
+function scrubSecretValue(text: string, secretValue: string): string {
+  const masked = secretValue.length > 0 ? text.split(secretValue).join('[REDACTED_SECRET]') : text;
+  return redactSecrets(masked);
+}
+
+/** Parses Gitleaks --json output while aggressively stripping every Secret occurrence. */
+export function parseGitleaksJson(stdout: string, repoRoot: string): ParsedScanOutput {
+  if (!stdout.trim()) return { records: [], parseErrors: 0, truncated: false };
+  let arr: unknown;
+  try {
+    arr = JSON.parse(stdout);
+  } catch {
+    return { records: [], parseErrors: 1, truncated: false };
+  }
+  if (!Array.isArray(arr)) return { records: [], parseErrors: 1, truncated: false };
+  const records: ScanRecord[] = [];
+  let truncated = false;
+  for (const rawItem of arr) {
+    if (records.length >= SCANNER_LIMITS.maxResultLines) {
+      truncated = true;
+      break;
+    }
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<string, unknown>;
+    const secretVal = asString(item.Secret) ?? '';
+    const rel = pathPosixRelative(repoRoot, asString(item.File) ?? 'repo');
+    const line = asNumber(item.StartLine);
+    const ruleId = clip(asString(item.RuleID) ?? 'secret-detected', 120);
+    const matchText = clip(scrubSecretValue(asString(item.Match) ?? '[REDACTED_SECRET]', secretVal), 160) ?? '[REDACTED_SECRET]';
+    const desc = clip(scrubSecretValue(asString(item.Description) ?? ruleId ?? 'Secret leak', secretVal), 160);
+    const safeObj = { ruleId, path: rel, line, redactedMatch: matchText, description: desc };
+    records.push({
+      host: clip(line !== undefined ? `${rel}:${line}` : rel, 200),
+      templateId: ruleId,
+      severity: 'high',
+      title: `${ruleId}: ${matchText}`.slice(0, 160),
+      raw: scrubSecretValue(JSON.stringify(safeObj), secretVal),
+    });
+  }
+  return { records, parseErrors: 0, truncated };
+}
+
+/** Parses osv-scanner --format json output into redacted vulnerability records. */
+export function parseOsvJson(stdout: string, repoRoot: string): ParsedScanOutput {
+  if (!stdout.trim()) return { records: [], parseErrors: 0, truncated: false };
+  let root: Record<string, unknown>;
+  try {
+    root = JSON.parse(stdout) as Record<string, unknown>;
+  } catch {
+    return { records: [], parseErrors: 1, truncated: false };
+  }
+  const results = Array.isArray(root.results) ? root.results : [];
+  const records: ScanRecord[] = [];
+  let truncated = false;
+  for (const res of results) {
+    if (!res || typeof res !== 'object') continue;
+    const resObj = res as Record<string, unknown>;
+    const source = (resObj.source && typeof resObj.source === 'object' ? resObj.source : {}) as Record<string, unknown>;
+    const rel = pathPosixRelative(repoRoot, asString(source.path) ?? 'manifest');
+    const packages = Array.isArray(resObj.packages) ? resObj.packages : [];
+    for (const pkgEntry of packages) {
+      if (!pkgEntry || typeof pkgEntry !== 'object') continue;
+      const pkgObj = pkgEntry as Record<string, unknown>;
+      const pkg = (pkgObj.package && typeof pkgObj.package === 'object' ? pkgObj.package : {}) as Record<string, unknown>;
+      const pkgName = asString(pkg.name) ?? 'unknown-pkg';
+      const pkgVer = asString(pkg.version) ?? '';
+      const vulns = Array.isArray(pkgObj.vulnerabilities) ? pkgObj.vulnerabilities : [];
+      for (const v of vulns) {
+        if (records.length >= SCANNER_LIMITS.maxResultLines) {
+          truncated = true;
+          break;
+        }
+        if (!v || typeof v !== 'object') continue;
+        const vObj = v as Record<string, unknown>;
+        const id = clip(asString(vObj.id) ?? 'OSV-UNKNOWN', 80)!;
+        const summary = clip(redactSecrets(asString(vObj.summary) ?? id), 160);
+        const obj = { id, path: rel, package: pkgName, version: pkgVer, summary };
+        records.push({
+          host: clip(rel, 200),
+          templateId: id,
+          templateName: `${pkgName}@${pkgVer}`.slice(0, 120),
+          severity: 'medium',
+          title: `${id} (${pkgName}@${pkgVer}): ${summary}`.slice(0, 160),
+          raw: redactSecrets(JSON.stringify(obj)),
+        });
+      }
+      if (truncated) break;
+    }
+    if (truncated) break;
+  }
+  return { records, parseErrors: 0, truncated };
+}
+
+function pathPosixRelative(repoRoot: string, rawFile: string): string {
+  const norm = rawFile.replace(/\\/g, '/');
+  const rootNorm = repoRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (norm.toLowerCase().startsWith(`${rootNorm.toLowerCase()}/`)) {
+    return norm.slice(rootNorm.length + 1);
+  }
+  return norm.replace(/^\/+/, '');
+}
+
+/** Summarizes SAST/secret/OSV repo records contained strictly within repoRoot. */
+export function summarizeRepoScanRecords(
+  records: readonly ScanRecord[],
+  repoRoot: string,
+  maxResults: number = SCANNER_LIMITS.maxModelResults
+): ScanSummary {
+  const results: ScanResultSummary[] = [];
+  let outOfScopeCount = 0;
+  let omittedCount = 0;
+  for (const record of records) {
+    const rawLoc = record.host ?? '';
+    const rawPath = rawLoc.replace(/:\d+$/, '');
+    const containment = rawPath ? checkDirectoryContainment(repoRoot, rawPath) : { allowed: false };
+    if (!containment.allowed) {
+      outOfScopeCount += 1;
+      continue;
+    }
+    if (results.length >= maxResults) {
+      omittedCount += 1;
+      continue;
+    }
+    results.push({
+      url: rawLoc.slice(0, 200),
+      host: rawLoc.slice(0, 200),
+      templateId: record.templateId,
+      templateName: record.templateName,
+      severity: record.severity,
+      title: record.title,
+      error: record.error,
+    });
+  }
+  return { results, outOfScopeCount, omittedCount };
 }

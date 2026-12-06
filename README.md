@@ -14,10 +14,13 @@ npm run cli -- headers https://staging.example.com
 npm run cli -- ledger verify
 
 # Configure absolute scanner paths, then run an approved preset
-npm run cli -- scope scanners --mode presets --httpx C:\tools\httpx.exe --nuclei C:\tools\nuclei.exe --ffuf C:\tools\ffuf.exe --nmap C:\tools\nmap.exe --templates C:\tools\nuclei-templates --wordlists C:\tools\wordlists
+npm run cli -- scope scanners --mode presets --httpx C:\tools\httpx.exe --nuclei C:\tools\nuclei.exe --ffuf C:\tools\ffuf.exe --nmap C:\tools\nmap.exe --semgrep C:\tools\semgrep.exe --gitleaks C:\tools\gitleaks.exe --osv C:\tools\osv-scanner.exe --templates C:\tools\nuclei-templates --wordlists C:\tools\wordlists --semgrep-rules C:\tools\semgrep-rules
 npm run cli -- scan httpx https://staging.example.com --confirm
 npm run cli -- scan ffuf https://staging.example.com/FUZZ --wordlist common.txt --rate 10 --confirm
 npm run cli -- scan nmap staging.example.com --ports 80,443,8080 --confirm
+npm run cli -- scan semgrep src/ --confirm
+npm run cli -- scan gitleaks src/ --confirm
+npm run cli -- scan osv package-lock.json --confirm
 
 # Deterministically verify a recorded finding (baseline failure -> worktree fix -> replay verification)
 npm run cli -- verify f-1 --mode baseline --confirm --json
@@ -40,15 +43,21 @@ npm run dev
   - `worktree_command`: Command executed inside `.karo/worktrees/<slug>` (`shell: false`), validated via `ScopeEngine.evaluateCommand(cmd, accessMode)` and `ApprovalGate` (requires `workspace` or `full`).
 - **Legacy compatibility:** Existing 0.1.0-0.1.2 `.karo/findings.json` files load automatically without a manual migration step.
 
-## Scoped Scanners (0.1.2 - 0.1.3)
+## Scoped Scanners & Egress Enforcement (0.1.2 - 0.1.4)
 
-Karo ships four fixed presets — `httpx`, `nuclei`, `ffuf`, and `nmap` — with a deliberately narrow contract:
+Karo ships seven fixed presets — `httpx`, `nuclei`, `ffuf`, `nmap`, `semgrep`, `gitleaks`, and `osv` — with a deliberately narrow contract:
 
 - **No model-supplied flags.** Argv is built from fixed constants plus schema-clamped bounds.
-- **Absolute binary paths only.** PATH lookup is rejected and `probeScannerVersion` uses per-tool flags (`-version`, `-V`, `--version`).
+- **Absolute binary paths only.** PATH lookup is rejected and `probeScannerVersion` uses per-tool flags (`-version`, `-V`, `--version`, `version`).
+- **Connect-time Validating Egress Proxy (`0.1.4`):** `httpx`, `nuclei`, and `ffuf` receive an isolated per-run loopback proxy (`127.0.0.1` + per-run `Proxy-Authorization` Basic token checked with `timingSafeEqual`) that runs `validateNavigationHop` + IP pinning on both plain HTTP requests and HTTPS `CONNECT` tunnels before upstream TCP connections open—closing DNS-rebinding TOCTOU without installing a TLS MITM root CA. Only the redacted `safeUrl` and counters are logged.
 - **`ffuf` bounds:** Single URL target (`targets.length === 1`), `FUZZ` allowed only in path/query, **redirects disabled (`-r` omitted)**, `<= 20 req/s`, `-t <= 10`, `-json`, and operator `ffufWordlistsDir` containment (non-symlink file, `<= 5 MiB`, `<= 5,000` lines; zero downloads).
 - **`nmap` bounds:** Unprivileged TCP connect scan only (`-sT -n -oX -`, zero OS detection or NSE scripts), `/28`-`/32` CIDR expansion checked per IP (`<= 16` hosts), IPv4 vs IPv6 `-6` split, bounded ports (`<= 100` expanded ports or `--top-ports 100`), `--max-rate 50`, `--host-timeout 15s`, and a pure-TS XML extractor rejecting `<!DOCTYPE`/`<!ENTITY`.
-- **E1 DNS-rebind mitigation:** `nmap -n` runs against pre-validated IPs (`ipToHostMap` preserves hostname attribution in summaries) and `http_poc` pins Node socket `lookup`. HTTPS external binaries (`httpx`, `nuclei`, `ffuf`) keep hostnames so TLS SNI/certificate validation remains intact and carry a residual connect-time DNS-rebinding disclosure until an egress proxy is added in 0.1.4.
+- **SAST / Secrets / CVE (`semgrep`, `gitleaks`, `osv`):** Repo-contained non-symlink paths only (`normalizeRepoScanTargets`), `--metrics=off --disable-version-check` with local `semgrepRulesDir`, `--no-git --redact` with explicit `Secret` scrubbing in `parseGitleaksJson`, and offline lockfile/tree scanning in `osv`.
+
+## SQLite WAL Persistence & Verified Playbooks (0.1.4)
+
+- Findings and verification history are stored transactionally in `.karo/karo.sqlite` via built-in `node:sqlite` (`WAL` mode + `busy_timeout = 5000`), auto-importing legacy `.karo/findings.json` on first open and mirroring `.karo/findings.json` for `'karo-evidence/1'` bundle parity.
+- **Fail-closed self-improvement loop (`.karo/playbooks/`):** Deterministic `replay` passes reaching `'verified'` promote secret-redacted fix lessons into `.karo/playbooks/verified/<id>.md`; failed replays/regressions append to `.karo/playbooks/regressions.jsonl`. Agents can query read-only `search_playbooks` (output wrapped in `<untrusted_target_response>`) but cannot self-promote unverified fixes.
 
 ## Verifiable Evidence Bundles
 

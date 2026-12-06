@@ -87,22 +87,29 @@ const SCANNER_ENV_ALLOWLIST = [
  * the operator's real `~/.config/nuclei/config.yaml` (which can set proxy, headers, or templates).
  * TEMP/TMP are also redirected to `runDir` so scratch/cache writes stay inside the scan directory.
  */
-export function buildScannerEnv(runDir: string, source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    NO_COLOR: '1',
-    TERM: 'dumb',
-    // Redirect per-user config/cache dirs into the isolated run directory so scanners cannot read
-    // the operator's real config (nuclei reads %AppData%\\nuclei\\config.yaml on Windows).
-    APPDATA: runDir,
-    USERPROFILE: runDir,
-    HOME: runDir,
-    XDG_CONFIG_HOME: runDir,
-    TEMP: runDir,
-    TMP: runDir,
-  };
+export function buildScannerEnv(
+  runDir: string,
+  source: NodeJS.ProcessEnv = process.env,
+  extraEnv?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
   for (const key of SCANNER_ENV_ALLOWLIST) {
     if (source[key] !== undefined) env[key] = source[key];
   }
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      env[k] = v;
+    }
+  }
+  // Security isolation keys always win and cannot be overwritten by extraEnv.
+  env.NO_COLOR = '1';
+  env.TERM = 'dumb';
+  env.APPDATA = runDir;
+  env.USERPROFILE = runDir;
+  env.HOME = runDir;
+  env.XDG_CONFIG_HOME = runDir;
+  env.TEMP = runDir;
+  env.TMP = runDir;
   return env;
 }
 
@@ -147,6 +154,7 @@ export function runScannerProcess(opts: {
   timeoutMs: number;
   maxStdoutBytes?: number;
   maxStderrBytes?: number;
+  extraEnv?: Record<string, string>;
   signal?: AbortSignal;
 }): Promise<ScannerProcessResult> {
   const maxStdout = Math.min(opts.maxStdoutBytes ?? SCANNER_LIMITS.maxStdoutBytes, SCANNER_LIMITS.maxStdoutBytes);
@@ -169,7 +177,7 @@ export function runScannerProcess(opts: {
       windowsHide: true,
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: buildScannerEnv(opts.cwd ?? process.cwd()),
+      env: buildScannerEnv(opts.cwd ?? process.cwd(), process.env, opts.extraEnv),
     });
 
     const cleanup = (): void => {
@@ -244,12 +252,19 @@ export function runScannerProcess(opts: {
 /** Probes a scanner's self-reported version, bounded and redacted; never fatal. */
 export async function probeScannerVersion(
   binaryPath: string,
-  scanner: 'httpx' | 'nuclei' | 'ffuf' | 'nmap' = 'httpx'
+  scanner: 'httpx' | 'nuclei' | 'ffuf' | 'nmap' | 'semgrep' | 'gitleaks' | 'osv' = 'httpx'
 ): Promise<string> {
-  const versionFlag = scanner === 'ffuf' ? '-V' : scanner === 'nmap' ? '--version' : '-version';
+  const args =
+    scanner === 'ffuf'
+      ? ['-V']
+      : scanner === 'gitleaks'
+        ? ['version']
+        : scanner === 'nmap' || scanner === 'semgrep' || scanner === 'osv'
+          ? ['--version']
+          : ['-version'];
   const result = await runScannerProcess({
     binaryPath,
-    args: [versionFlag],
+    args,
     cwd: path.dirname(binaryPath),
     timeoutMs: 5_000,
     maxStdoutBytes: 8 * 1024,

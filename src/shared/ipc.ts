@@ -69,6 +69,24 @@ export interface EvidenceExportResult {
   error?: string;
 }
 
+export interface StorageStatus {
+  sqlitePath: string;
+  sqliteWal: boolean;
+  findingsCount: number;
+}
+
+export interface PlaybookStats {
+  verifiedCount: number;
+  regressionCount: number;
+}
+
+export interface EgressProxySummary {
+  safeUrl: string;
+  allowedCount: number;
+  blockedCount: number;
+  authDeniedCount: number;
+}
+
 export interface KaroDesktopApi {
   getState: () => Promise<{
     workspaceRoot: string;
@@ -80,6 +98,9 @@ export interface KaroDesktopApi {
     findings: FindingItem[];
     jobs: JobItem[];
     browserPolicy: BrowserPolicyState;
+    storageStatus?: StorageStatus;
+    playbookStats?: PlaybookStats;
+    lastProxyStats?: EgressProxySummary | null;
   }>;
   selectWorkspace: () => Promise<{ workspaceRoot: string; scope: ScopeConfig } | null>;
   saveScope: (
@@ -93,6 +114,7 @@ export interface KaroDesktopApi {
       scannerBinaries: ScannerBinaries;
       nucleiTemplatesDir?: string;
       ffufWordlistsDir?: string;
+      semgrepRulesDir?: string;
     }>
   ) => Promise<ScopeConfig>;
   verifyFinding: (req: {

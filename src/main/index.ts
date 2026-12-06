@@ -757,6 +757,9 @@ function registerIpc(): void {
       findings: runtime.getFindings(),
       jobs: [...jobs],
       browserPolicy: getBrowserPolicyState(),
+      storageStatus: runtime.getStorageStatus(),
+      playbookStats: runtime.getPlaybookStats(),
+      lastProxyStats: runtime.getLastProxyStats(),
     };
   });
 
@@ -786,6 +789,7 @@ function registerIpc(): void {
       scannerBinaries: ScannerBinariesSchema.optional(),
       nucleiTemplatesDir: z.string().min(3).optional(),
       ffufWordlistsDir: z.string().min(3).optional(),
+      semgrepRulesDir: z.string().min(3).optional(),
     })
     .strict();
 

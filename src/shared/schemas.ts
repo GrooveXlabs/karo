@@ -52,7 +52,7 @@ export type EffortLevel = z.infer<typeof EffortLevelSchema>;
 export const ScannerModeSchema = z.enum(['off', 'presets']);
 export type ScannerMode = z.infer<typeof ScannerModeSchema>;
 
-export const ScannerIdSchema = z.enum(['httpx', 'nuclei', 'ffuf', 'nmap']);
+export const ScannerIdSchema = z.enum(['httpx', 'nuclei', 'ffuf', 'nmap', 'semgrep', 'gitleaks', 'osv']);
 export type ScannerId = z.infer<typeof ScannerIdSchema>;
 
 /** Absolute paths only: PATH resolution is rejected to avoid binary name collisions (e.g. Python httpx). */
@@ -62,6 +62,9 @@ export const ScannerBinariesSchema = z
     nuclei: z.string().min(3).optional(),
     ffuf: z.string().min(3).optional(),
     nmap: z.string().min(3).optional(),
+    semgrep: z.string().min(3).optional(),
+    gitleaks: z.string().min(3).optional(),
+    osv: z.string().min(3).optional(),
   })
   .default({});
 export type ScannerBinaries = z.infer<typeof ScannerBinariesSchema>;
@@ -79,6 +82,7 @@ export const ScopeConfigSchema = z.object({
   scannerBinaries: ScannerBinariesSchema,
   nucleiTemplatesDir: z.string().min(3).optional(),
   ffufWordlistsDir: z.string().min(3).optional(),
+  semgrepRulesDir: z.string().min(3).optional(),
   createdAt: z.string(),
 });
 export type ScopeConfig = z.infer<typeof ScopeConfigSchema>;

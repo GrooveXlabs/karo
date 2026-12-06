@@ -51,6 +51,8 @@ function makeFinding(): FindingItem {
     pocCommand: 'curl "https://staging.acme.com/search?q=<script>alert(1)</script>"',
     pocVerified: true,
     testStatus: 'passed',
+    verificationStatus: 'verified',
+    verificationHistory: [],
     createdAt: new Date().toISOString(),
   };
 }
@@ -299,5 +301,40 @@ describe('evidence bundles', () => {
         outDir: path.join(repoRoot, '.karo', 'evidence', 'scans'),
       })
     ).rejects.toThrow(/scanner evidence directory/);
+  });
+
+  it('includes additive verification timeline inside report.md and escaped script-free report.html', async () => {
+    const { repoRoot } = await createFixture();
+    const created = await createEvidenceBundle(repoRoot, {
+      findings: [
+        {
+          ...makeFinding(),
+          verificationStatus: 'verified',
+          verificationHistory: [
+            {
+              mode: 'replay',
+              kind: 'http_poc',
+              passed: true,
+              statusAfter: 'verified',
+              summary: 'HTTP 403 <script>alert(1)</script>',
+              executedAt: new Date().toISOString(),
+            },
+          ],
+        },
+      ],
+      scope: makeScope(repoRoot),
+      worktrees: new WorktreeManager(repoRoot),
+      ledgerPath: path.join(repoRoot, '.karo', 'audit.jsonl'),
+      toolVersion: '0.1.3',
+      signingKey: SEED,
+    });
+    const verified = await verifyEvidenceBundle(created.dir);
+    expect(verified.valid).toBe(true);
+    const md = fs.readFileSync(path.join(created.dir, 'report.md'), 'utf8');
+    const html = fs.readFileSync(path.join(created.dir, 'report.html'), 'utf8');
+    expect(md).toContain('### Verification Timeline');
+    expect(md).toContain('verified');
+    expect(html).toContain('<th>Verification</th>');
+    expect(html).not.toContain('<script>alert(1)</script>');
   });
 });

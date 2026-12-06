@@ -95,6 +95,17 @@ export class WorktreeManager {
       .join('\n');
   }
 
+  /** Returns true only when the worktree has uncommitted or staged changes relative to HEAD. */
+  hasDiffChanges(slug: string): boolean {
+    this.assertValidSlug(slug);
+    const worktreePath = path.join(this.repoRoot, '.karo', 'worktrees', slug);
+    if (!fs.existsSync(worktreePath)) {
+      return false;
+    }
+    const status = this.runGit(['status', '--porcelain'], worktreePath);
+    return status.length > 0;
+  }
+
   discardFixWorktree(slug: string): void {
     this.assertValidSlug(slug);
     const worktreePath = path.join(this.repoRoot, '.karo', 'worktrees', slug);

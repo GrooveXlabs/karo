@@ -4,6 +4,7 @@ import type { AccessMode, EffortLevel } from '@shared/schemas';
 import { KaroRuntime, loadOrCreateScope } from '@core/karoRuntime';
 import { createEvidenceBundle, verifyEvidenceBundle } from '@core/evidence/evidenceBundle';
 import { NUCLEI_SEVERITIES, isScannerId, type NucleiSeverity } from '@core/scanners/scannerPresets';
+import { probeScannerVersion, resolveScannerBinary } from '@core/scanners/scannerRunner';
 import { KARO_VERSION } from '@shared/version';
 
 function getFlagValues(args: string[], flag: string): string[] {
@@ -35,9 +36,12 @@ Usage:
   karo init [--repo <dir>] [--target <hostOrCidr>]... [--deny <hostOrCidr>]... [--allow-private]
   karo scope show [--repo <dir>]
   karo scope check <urlOrTarget> [--repo <dir>]
-  karo scope scanners [--mode off|presets] [--httpx <abs.exe>] [--nuclei <abs.exe>] [--templates <absDir>] [--repo <dir>]
-  karo scan <httpx|nuclei> <target> [--target <target>]... [--rate <1-30>] [--timeout <5-60>]
-             [--severity info,low,medium,high,critical] --confirm [--repo <dir>]
+  karo scope scanners [--mode off|presets] [--httpx <abs.exe>] [--nuclei <abs.exe>] [--ffuf <abs.exe>] [--nmap <abs.exe>]
+                      [--templates <absDir>] [--wordlists <absDir>] [--repo <dir>]
+  karo scan <httpx|nuclei|ffuf|nmap> <target> [--target <target>]... [--rate <1-30>] [--timeout <5-60>]
+             [--severity info,low,medium,high,critical] [--wordlist <name>] [--ports <ports>] --confirm [--repo <dir>]
+  karo verify <finding-id> [--mode baseline|replay] [--worktree <slug>] [--access-mode read-only|workspace|full]
+              [--confirm] [--json] [--repo <dir>]  (exits: 0=verified, 1=error/failed check, 2=blocked/regression)
   karo headers <url> [--repo <dir>]
   karo ledger verify [--repo <dir>]
   karo findings [--repo <dir>]
@@ -116,6 +120,8 @@ async function main(): Promise<void> {
       for (const [flag, key] of [
         ['--httpx', 'httpx'],
         ['--nuclei', 'nuclei'],
+        ['--ffuf', 'ffuf'],
+        ['--nmap', 'nmap'],
       ] as const) {
         const value = getFlag(argv, flag);
         if (value === undefined) continue;
@@ -124,7 +130,13 @@ async function main(): Promise<void> {
           process.exitCode = 1;
           return;
         }
-        binaries[key] = value;
+        const probed = resolveScannerBinary(key, value);
+        if (!probed.ok) {
+          console.error(`[karo] ${flag} rejected: ${probed.reason}`);
+          process.exitCode = 1;
+          return;
+        }
+        binaries[key] = probed.binary.path;
         changed = true;
       }
       const templates = getFlag(argv, '--templates');
@@ -133,18 +145,32 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         return;
       }
+      const wordlists = getFlag(argv, '--wordlists');
+      if (wordlists !== undefined && !path.isAbsolute(wordlists)) {
+        console.error('[karo] --wordlists must be an absolute path to a local ffuf wordlists directory.');
+        process.exitCode = 1;
+        return;
+      }
       rt.updateScope({
         ...(mode !== undefined ? { scannerMode: mode } : {}),
         ...(changed ? { scannerBinaries: binaries } : {}),
         ...(templates !== undefined ? { nucleiTemplatesDir: templates } : {}),
+        ...(wordlists !== undefined ? { ffufWordlistsDir: wordlists } : {}),
       });
       const updated = rt.getScope();
+      const probedVersions: Record<string, string> = {};
+      for (const s of ['httpx', 'nuclei', 'ffuf', 'nmap'] as const) {
+        const binPath = updated.scannerBinaries[s];
+        if (binPath) probedVersions[s] = await probeScannerVersion(binPath, s);
+      }
       console.log(
         JSON.stringify(
           {
             scannerMode: updated.scannerMode,
             scannerBinaries: updated.scannerBinaries,
+            scannerVersions: probedVersions,
             nucleiTemplatesDir: updated.nucleiTemplatesDir,
+            ffufWordlistsDir: updated.ffufWordlistsDir,
           },
           null,
           2
@@ -243,8 +269,10 @@ async function main(): Promise<void> {
       console.error(`  ${prompt.summary}`);
       return { requestId: prompt.id, approved: true };
     });
+    const wordlist = getFlag(argv, '--wordlist');
+    const ports = getFlag(argv, '--ports');
     try {
-      const outcome = await rt.runScopedScanner({ scanner, targets, rateLimit, timeoutSec, severities });
+      const outcome = await rt.runScopedScanner({ scanner, targets, rateLimit, timeoutSec, severities, wordlist, ports });
       console.log(outcome.output);
       if (!outcome.ok) process.exitCode = outcome.blocked ? 2 : 1;
     } finally {
@@ -349,6 +377,64 @@ async function main(): Promise<void> {
     console.log(result.reply);
     const costLabel = typeof result.costUsd === 'number' ? ` cost=$${result.costUsd.toFixed(6)}` : '';
     console.error(`\n[karo] model=${result.model} steps=${result.steps.length} findings=${result.findingsAdded.length}${costLabel}`);
+    return;
+  }
+
+  if (cmd === 'verify') {
+    const findingId = argv[1];
+    if (!findingId || findingId.startsWith('--')) {
+      console.error('Usage: karo verify <finding-id> [--mode baseline|replay] [--worktree <slug>] [--access-mode read-only|workspace|full] [--confirm] [--json] [--repo <dir>]');
+      process.exitCode = 1;
+      return;
+    }
+    const mode = (getFlag(argv, '--mode') === 'baseline' ? 'baseline' : 'replay') as 'baseline' | 'replay';
+    const worktreeSlug = getFlag(argv, '--worktree');
+    const confirm = argv.includes('--confirm');
+    const jsonOut = argv.includes('--json');
+    const rawAccess = getFlag(argv, '--access-mode');
+    const accessMode = (
+      rawAccess === 'read-only' || rawAccess === 'workspace' || rawAccess === 'full'
+        ? rawAccess
+        : confirm
+          ? 'workspace'
+          : 'read-only'
+    ) as 'read-only' | 'workspace' | 'full';
+
+    if (!confirm) {
+      const msg = `Refusing non-interactive verification without --confirm. Re-run: karo verify ${findingId} --mode ${mode} --confirm`;
+      if (jsonOut) console.log(JSON.stringify({ ok: false, blocked: true, error: msg }));
+      else console.error(msg);
+      process.exitCode = 2;
+      return;
+    }
+
+    const gate = rt.getApprovalGate();
+    gate.setResponder(async (prompt) => {
+      if (prompt.actionClass !== 'verify') {
+        return { requestId: prompt.id, approved: false };
+      }
+      return { requestId: prompt.id, approved: true };
+    });
+    try {
+      const outcome = await rt.verifyFindingPatch({
+        findingId,
+        mode,
+        worktreeSlug,
+        accessMode,
+        actor: 'cli',
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify(outcome, null, 2));
+      } else if (outcome.ok) {
+        console.log(`[verified] ${outcome.finding.id} status=${outcome.finding.verificationStatus} (${outcome.record?.summary ?? ''})`);
+      } else {
+        console.error(`[${outcome.blocked ? 'blocked' : 'failed'}] ${outcome.error ?? outcome.record?.summary ?? 'Verification failed'}`);
+        if (outcome.nextCommand) console.error(`Next: ${outcome.nextCommand}`);
+      }
+      process.exitCode = outcome.ok ? 0 : outcome.blocked || outcome.finding.verificationStatus === 'regression' ? 2 : 1;
+    } finally {
+      gate.setResponder(undefined);
+    }
     return;
   }
 

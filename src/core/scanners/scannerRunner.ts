@@ -242,12 +242,16 @@ export function runScannerProcess(opts: {
 }
 
 /** Probes a scanner's self-reported version, bounded and redacted; never fatal. */
-export async function probeScannerVersion(binaryPath: string): Promise<string> {
+export async function probeScannerVersion(
+  binaryPath: string,
+  scanner: 'httpx' | 'nuclei' | 'ffuf' | 'nmap' = 'httpx'
+): Promise<string> {
+  const versionFlag = scanner === 'ffuf' ? '-V' : scanner === 'nmap' ? '--version' : '-version';
   const result = await runScannerProcess({
     binaryPath,
-    args: ['-version'],
+    args: [versionFlag],
     cwd: path.dirname(binaryPath),
-    timeoutMs: 10_000,
+    timeoutMs: 5_000,
     maxStdoutBytes: 8 * 1024,
     maxStderrBytes: 8 * 1024,
   });

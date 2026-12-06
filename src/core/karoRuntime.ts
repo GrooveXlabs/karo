@@ -28,6 +28,15 @@ import { ScopeEngine } from '@core/scope/scopeEngine';
 import { redactUrl, redactSecrets } from '@core/security/sanitizer';
 import { KARO_VERSION } from '@shared/version';
 import type { NucleiSeverity, ScannerId } from '@core/scanners/scannerPresets';
+import {
+  getFindingsPath,
+  loadFindings,
+  saveFindingsAtomic,
+  withFindingVerifyLock,
+} from '@core/agent/findingsStore';
+import { executeFindingVerification, type VerifyFindingOutcome } from '@core/verify/verifyRunner';
+
+export { getFindingsPath };
 
 export function getKaroDir(repoRoot: string): string {
   return path.join(repoRoot, '.karo');
@@ -41,26 +50,7 @@ export function getLedgerPath(repoRoot: string): string {
   return path.join(getKaroDir(repoRoot), 'audit.jsonl');
 }
 
-export function getFindingsPath(repoRoot: string): string {
-  return path.join(getKaroDir(repoRoot), 'findings.json');
-}
-
-function loadFindings(repoRoot: string): FindingItem[] {
-  const file = getFindingsPath(repoRoot);
-  if (!fs.existsSync(file)) return [];
-  try {
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (!Array.isArray(raw)) return [];
-    return raw.map((item) => FindingItemSchema.parse(item));
-  } catch {
-    return [];
-  }
-}
-
-function saveFindings(repoRoot: string, items: FindingItem[]): void {
-  fs.mkdirSync(getKaroDir(repoRoot), { recursive: true });
-  fs.writeFileSync(getFindingsPath(repoRoot), JSON.stringify(items, null, 2), 'utf8');
-}
+// Findings persistence delegated to @core/agent/findingsStore
 
 export function loadOrCreateScope(
   repoRoot: string,
@@ -166,6 +156,7 @@ export class KaroRuntime {
         | 'scannerMode'
         | 'scannerBinaries'
         | 'nucleiTemplatesDir'
+        | 'ffufWordlistsDir'
       >
     >
   ): ScopeConfig {
@@ -222,8 +213,86 @@ export class KaroRuntime {
   addFinding(finding: FindingItem): FindingItem {
     const validated = FindingItemSchema.parse(finding);
     this.findings.unshift(validated);
-    saveFindings(this.repoRoot, this.findings);
+    saveFindingsAtomic(this.repoRoot, this.findings);
     return validated;
+  }
+
+  /** Deterministically executes baseline or post-patch replay verification for a finding. */
+  async verifyFindingPatch(input: {
+    findingId: string;
+    mode: 'baseline' | 'replay';
+    accessMode: AccessMode;
+    worktreeSlug?: string;
+    actor?: string;
+    signal?: AbortSignal;
+  }): Promise<VerifyFindingOutcome> {
+    return withFindingVerifyLock(input.findingId, async () => {
+      const idx = this.findings.findIndex((f) => f.id === input.findingId);
+      const targetFinding = this.findings[idx];
+      if (idx === -1 || !targetFinding) {
+        return {
+          ok: false,
+          blocked: true,
+          finding: FindingItemSchema.parse({
+            id: input.findingId,
+            severity: 'INFO',
+            title: 'Not found',
+            target: 'unknown',
+            pocCommand: '',
+            pocVerified: false,
+          }),
+          error: `Finding '${input.findingId}' not found.`,
+          nextCommand: 'karo findings list',
+        };
+      }
+
+      const outcome = await executeFindingVerification(
+        {
+          engine: this.engine,
+          ledger: this.ledger,
+          worktrees: this.worktrees,
+          approvalGate: this.approvalGate,
+        },
+        {
+          finding: targetFinding,
+          mode: input.mode,
+          accessMode: input.accessMode,
+          worktreeSlug: input.worktreeSlug,
+          actor: input.actor ?? 'operator',
+          signal: input.signal,
+        }
+      );
+
+      if (!outcome.blocked) {
+        this.findings[idx] = outcome.finding;
+        saveFindingsAtomic(this.repoRoot, this.findings);
+      }
+      return outcome;
+    });
+  }
+
+  /** Transitions open findings tied to a worktree slug to 'patched' when real git diff exists. */
+  markFindingsPatchedForWorktree(slug: string): void {
+    if (!this.worktrees.hasDiffChanges(slug)) return;
+    let changed = false;
+    this.findings = this.findings.map((f) => {
+      const fSlug = f.worktreeSlug ?? f.worktreeBranch?.replace(/^karo\/fix-/, '');
+      if (fSlug === slug && f.verificationStatus === 'open') {
+        changed = true;
+        return { ...f, verificationStatus: 'patched', worktreeSlug: slug, worktreeBranch: `karo/fix-${slug}` };
+      }
+      return f;
+    });
+    if (changed) {
+      saveFindingsAtomic(this.repoRoot, this.findings);
+      this.ledger.append({
+        actor: 'system',
+        action: 'verify.patch_linked',
+        target: `karo/fix-${slug}`,
+        decision: 'info',
+        reason: `Linked non-empty worktree diff for karo/fix-${slug}; transitioned open findings to patched.`,
+      });
+    }
   }
 
   /** Runs one operator-approved scanner preset without an LLM in the loop (CLI and tests). */
@@ -233,6 +302,8 @@ export class KaroRuntime {
     rateLimit?: number;
     timeoutSec?: number;
     severities?: NucleiSeverity[];
+    wordlist?: string;
+    ports?: string;
     signal?: AbortSignal;
   }): Promise<ToolExecutionOutcome> {
     const ctx: ToolExecutionContext = {
@@ -251,6 +322,7 @@ export class KaroRuntime {
       scannerMode: this.scope.scannerMode,
       scannerBinaries: this.scope.scannerBinaries,
       nucleiTemplatesDir: this.scope.nucleiTemplatesDir,
+      ffufWordlistsDir: this.scope.ffufWordlistsDir,
       toolVersion: KARO_VERSION,
       signal: input.signal,
     };
@@ -263,6 +335,8 @@ export class KaroRuntime {
         rateLimit: input.rateLimit,
         timeoutSec: input.timeoutSec,
         severities: input.severities,
+        wordlist: input.wordlist,
+        ports: input.ports,
       })
     );
   }
@@ -312,7 +386,7 @@ export class KaroRuntime {
       'You are Karo, an autonomous AppSec & Patch Verification engineer.',
       `Current access mode: ${input.accessMode}.`,
       `Browser capability: ${this.scope.browserCapability}; screenshot egress: ${this.scope.screenshotEgress}.`,
-      `Scoped scanners: ${this.scope.scannerMode === 'presets' ? 'presets enabled (httpx, nuclei; fixed argv, scope revalidated, approval required per run)' : 'disabled'}.`,
+      `Scoped scanners: ${this.scope.scannerMode === 'presets' ? 'presets enabled (httpx, nuclei, ffuf, nmap; fixed argv, scope revalidated, approval required per run)' : 'disabled'}.`,
       `Authorized targets: ${this.scope.allowedTargets.join(', ') || 'none (repo-only)'}.`,
       `Denied targets: ${this.scope.deniedTargets.join(', ') || 'none'}.`,
       'Use scoped tools to inspect files, audit authorized targets, test in isolated worktrees (write_worktree_file), and record verified findings (record_finding).',
@@ -340,6 +414,9 @@ export class KaroRuntime {
           scannerMode: this.scope.scannerMode,
           scannerBinaries: this.scope.scannerBinaries,
           nucleiTemplatesDir: this.scope.nucleiTemplatesDir,
+          ffufWordlistsDir: this.scope.ffufWordlistsDir,
+          verifyFindingPatch: (opts) => this.verifyFindingPatch(opts),
+          markFindingsPatchedForWorktree: (slug) => this.markFindingsPatchedForWorktree(slug),
           toolVersion: KARO_VERSION,
           resolveSecretRef: input.resolveSecretRef,
           dnsLookup: input.dnsLookup,

@@ -73,9 +73,12 @@ export default function App() {
   const termInstanceRef = useRef<Terminal | null>(null);
   const [termCommand, setTermCommand] = useState('git status');
 
-  // Worktree / Diff state
+  // Worktree / Diff & Verification state
   const [worktreeSlug, setWorktreeSlug] = useState('security-fix-01');
   const [worktreeDiff, setWorktreeDiff] = useState<string>('');
+  const [selectedFindingId, setSelectedFindingId] = useState<string | null>(null);
+  const [verifyBusyMode, setVerifyBusyMode] = useState<'baseline' | 'replay' | null>(null);
+  const [verifyFeedback, setVerifyFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Modals & Policy
   const [showScopeModal, setShowScopeModal] = useState(false);
@@ -87,7 +90,10 @@ export default function App() {
   const [scopeScannerMode, setScopeScannerMode] = useState<ScannerMode>('off');
   const [scopeHttpxPath, setScopeHttpxPath] = useState('');
   const [scopeNucleiPath, setScopeNucleiPath] = useState('');
+  const [scopeFfufPath, setScopeFfufPath] = useState('');
+  const [scopeNmapPath, setScopeNmapPath] = useState('');
   const [scopeTemplatesDir, setScopeTemplatesDir] = useState('');
+  const [scopeWordlistsDir, setScopeWordlistsDir] = useState('');
   const [evidenceStatus, setEvidenceStatus] = useState<EvidenceExportResult | null>(null);
   const [browserPolicy, setBrowserPolicy] = useState<BrowserPolicyState | null>(null);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalPrompt[]>([]);
@@ -108,7 +114,10 @@ export default function App() {
     setScopeScannerMode(s.scope.scannerMode ?? 'off');
     setScopeHttpxPath(s.scope.scannerBinaries?.httpx ?? '');
     setScopeNucleiPath(s.scope.scannerBinaries?.nuclei ?? '');
+    setScopeFfufPath(s.scope.scannerBinaries?.ffuf ?? '');
+    setScopeNmapPath(s.scope.scannerBinaries?.nmap ?? '');
     setScopeTemplatesDir(s.scope.nucleiTemplatesDir ?? '');
+    setScopeWordlistsDir(s.scope.ffufWordlistsDir ?? '');
     setBrowserPolicy(s.browserPolicy);
     setHasVaultKey(s.hasVaultKey);
     setLedgerStatus({ valid: s.ledgerValid, count: s.ledgerCount });
@@ -294,9 +303,11 @@ export default function App() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-    const scannerBinaries: { httpx?: string; nuclei?: string } = {};
+    const scannerBinaries: { httpx?: string; nuclei?: string; ffuf?: string; nmap?: string } = {};
     if (scopeHttpxPath.trim().length >= 3) scannerBinaries.httpx = scopeHttpxPath.trim();
     if (scopeNucleiPath.trim().length >= 3) scannerBinaries.nuclei = scopeNucleiPath.trim();
+    if (scopeFfufPath.trim().length >= 3) scannerBinaries.ffuf = scopeFfufPath.trim();
+    if (scopeNmapPath.trim().length >= 3) scannerBinaries.nmap = scopeNmapPath.trim();
     await window.karoApi.saveScope({
       allowedTargets: parseList(scopeAllowedInput),
       deniedTargets: parseList(scopeDeniedInput),
@@ -306,9 +317,36 @@ export default function App() {
       scannerMode: scopeScannerMode,
       scannerBinaries,
       nucleiTemplatesDir: scopeTemplatesDir.trim().length >= 3 ? scopeTemplatesDir.trim() : undefined,
+      ffufWordlistsDir: scopeWordlistsDir.trim().length >= 3 ? scopeWordlistsDir.trim() : undefined,
     });
     setShowScopeModal(false);
     await refreshState();
+  }
+
+  async function handleVerifySelectedFinding(mode: 'baseline' | 'replay') {
+    const targetFinding = findings.find((f) => f.id === selectedFindingId) ?? findings[0];
+    if (!targetFinding || verifyBusyMode) return;
+    setVerifyBusyMode(mode);
+    setVerifyFeedback(null);
+    try {
+      const res = await window.karoApi.verifyFinding({
+        findingId: targetFinding.id,
+        mode,
+        accessMode,
+        worktreeSlug: worktreeSlug.trim() || undefined,
+      });
+      setVerifyFeedback({
+        ok: res.ok,
+        text: res.ok
+          ? `${mode} verified -> status=${res.finding.verificationStatus}`
+          : res.error ?? `Verification ${mode} failed${res.nextCommand ? ` (Next: ${res.nextCommand})` : ''}`,
+      });
+      await refreshState();
+    } catch (err) {
+      setVerifyFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setVerifyBusyMode(null);
+    }
   }
 
   async function handleExportEvidence() {
@@ -745,38 +783,54 @@ export default function App() {
                   <div key={f.id} className="rounded border border-white/[0.08] bg-[#0F0F12] p-3 font-mono text-[11px]">
                     <div className="mb-1 flex items-center justify-between gap-2">
                       <span className="font-semibold text-white">{f.title}</span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] ${
-                          f.severity === 'CRIT' || f.severity === 'HIGH'
-                            ? 'bg-red-950/60 text-red-300'
-                            : f.severity === 'MED'
-                              ? 'bg-amber-950/60 text-amber-300'
-                              : 'bg-zinc-800 text-zinc-300'
-                        }`}
-                      >
-                        {f.severity}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[9px] uppercase tracking-wide ${
+                            f.verificationStatus === 'verified'
+                              ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300'
+                              : f.verificationStatus === 'regression'
+                                ? 'border-rose-500/30 bg-rose-950/30 text-rose-300'
+                                : f.verificationStatus === 'patched'
+                                  ? 'border-amber-500/30 bg-amber-950/30 text-amber-300'
+                                  : 'border-white/[0.1] bg-zinc-900 text-zinc-400'
+                          }`}
+                        >
+                          {f.verificationStatus ?? 'open'}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] ${
+                            f.severity === 'CRIT' || f.severity === 'HIGH'
+                              ? 'bg-red-950/60 text-red-300'
+                              : f.severity === 'MED'
+                                ? 'bg-amber-950/60 text-amber-300'
+                                : 'bg-zinc-800 text-zinc-300'
+                          }`}
+                        >
+                          {f.severity}
+                        </span>
+                      </div>
                     </div>
                     <div className="text-[10px] text-zinc-400">
                       Target: {f.target} · PoC: {f.pocVerified ? 'Verified' : 'Unverified'}
                     </div>
                     {f.description && <p className="mt-1.5 font-sans text-xs text-zinc-300">{f.description}</p>}
-                    <pre className="mt-2 overflow-x-auto rounded bg-[#08080A] p-2 text-[10px] text-zinc-300">{f.pocCommand}</pre>
-                    {f.worktreeBranch && (
-                      <div className="mt-2 flex items-center justify-between text-[10px] text-emerald-400">
-                        <span>Worktree: {f.worktreeBranch}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setWorktreeSlug(f.worktreeBranch!.replace(/^karo\/fix-/, ''));
-                            setActiveTab('diff');
-                          }}
-                          className="rounded border border-white/[0.08] px-2 py-0.5 text-zinc-200 hover:border-white/20"
-                        >
-                          Inspect Diff
-                        </button>
-                      </div>
-                    )}
+                    <pre className="mt-2 overflow-x-auto whitespace-pre rounded bg-[#08080A] p-2 text-[10px] text-zinc-300">{f.pocCommand}</pre>
+                    <div className="mt-2 flex items-center justify-between text-[10px] text-emerald-400">
+                      <span>{f.worktreeBranch ? `Worktree: ${f.worktreeBranch}` : 'No worktree attached'}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedFindingId(f.id);
+                          const slug = (f.worktreeSlug ?? f.worktreeBranch?.replace(/^karo\/fix-/, '')) || `fix-${f.id}`;
+                          setWorktreeSlug(slug);
+                          setActiveTab('diff');
+                          void window.karoApi.getWorktreeDiff(slug).then((d) => setWorktreeDiff(d.ok ? (d.diff ?? '') : (d.error ?? '')));
+                        }}
+                        className="rounded border border-white/[0.08] px-2 py-0.5 text-zinc-200 hover:border-white/20 focus-visible:outline focus-visible:outline-1 focus-visible:outline-white/50"
+                      >
+                        Inspect & Verify
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -785,6 +839,51 @@ export default function App() {
 
           {/* Proof & Diff Tab */}
           <div className={`flex flex-1 flex-col p-3 ${activeTab === 'diff' ? 'flex' : 'hidden'}`}>
+            {(() => {
+              const activeFinding = findings.find((f) => f.id === selectedFindingId) ?? findings[0];
+              if (!activeFinding) return null;
+              const isWorktreeSpec = activeFinding.pocSpec?.kind === 'worktree_command';
+              const readOnlyBlocked = isWorktreeSpec && accessMode === 'read-only';
+              return (
+                <div className="mb-2 rounded border border-white/[0.08] bg-[#0F0F12] p-2.5 font-mono text-[10px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-zinc-200">
+                      <span className="font-semibold">{activeFinding.title}</span>{' '}
+                      <span className="text-zinc-500">({activeFinding.verificationStatus ?? 'open'})</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={Boolean(verifyBusyMode) || readOnlyBlocked || !activeFinding.pocSpec}
+                        onClick={() => void handleVerifySelectedFinding('baseline')}
+                        className="rounded border border-white/[0.08] bg-[#141418] px-2 py-0.5 text-zinc-200 hover:border-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        {verifyBusyMode === 'baseline' ? 'Running Baseline...' : 'Run Baseline'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(verifyBusyMode) || readOnlyBlocked || !activeFinding.pocSpec}
+                        onClick={() => void handleVerifySelectedFinding('replay')}
+                        className="rounded border border-emerald-500/30 bg-emerald-950/30 px-2 py-0.5 text-emerald-300 hover:border-emerald-400/50 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        {verifyBusyMode === 'replay' ? 'Verifying...' : 'Verify Patch'}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-3 text-zinc-400">
+                    <span>Baseline: {activeFinding.baselineResult ? (activeFinding.baselineResult.passed ? 'Matched fail' : 'Mismatch') : 'Not run'}</span>
+                    <span>Patch: {activeFinding.worktreeBranch ?? 'Unlinked'}</span>
+                    <span>Replay: {activeFinding.replayResult ? `${activeFinding.replayResult.statusAfter} (${activeFinding.replayResult.summary})` : 'Pending'}</span>
+                  </div>
+                  {readOnlyBlocked && (
+                    <div className="mt-1 text-amber-300">Worktree command verification disabled in read-only mode. Switch Access pill to workspace.</div>
+                  )}
+                  {verifyFeedback && (
+                    <div className={`mt-1 ${verifyFeedback.ok ? 'text-emerald-300' : 'text-rose-300'}`}>{verifyFeedback.text}</div>
+                  )}
+                </div>
+              );
+            })()}
             <div className="mb-2 flex items-center gap-2">
               <input
                 value={worktreeSlug}
@@ -807,7 +906,7 @@ export default function App() {
                 Load Diff
               </button>
             </div>
-            <pre className="flex-1 overflow-auto rounded border border-white/[0.08] bg-[#0B0B0E] p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
+            <pre className="flex-1 overflow-auto whitespace-pre rounded border border-white/[0.08] bg-[#0B0B0E] p-3 font-mono text-[11px] leading-relaxed text-zinc-300">
               {worktreeDiff || 'Create an isolated karo/fix-<slug> worktree to stage and verify patches without touching main.'}
             </pre>
           </div>
@@ -926,29 +1025,58 @@ export default function App() {
                   className="rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[11px] text-white"
                 >
                   <option value="off">off (default)</option>
-                  <option value="presets">presets (httpx, nuclei)</option>
+                  <option value="presets">presets (httpx, nuclei, ffuf, nmap)</option>
                 </select>
               </div>
               {scopeScannerMode === 'presets' && (
-                <div className="space-y-1.5">
+                <div className="space-y-2 rounded border border-white/[0.06] bg-[#08080A]/60 p-2">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">Scanner Binaries (absolute paths)</div>
                   <input
+                    aria-label="httpx binary path"
                     value={scopeHttpxPath}
                     onChange={(e) => setScopeHttpxPath(e.target.value)}
                     placeholder="Absolute httpx binary path (e.g. D:\tools\httpx.exe)"
                     className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
                   />
                   <input
+                    aria-label="nuclei binary path"
                     value={scopeNucleiPath}
                     onChange={(e) => setScopeNucleiPath(e.target.value)}
                     placeholder="Absolute nuclei binary path (e.g. D:\tools\nuclei.exe)"
                     className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
                   />
                   <input
+                    aria-label="ffuf binary path"
+                    value={scopeFfufPath}
+                    onChange={(e) => setScopeFfufPath(e.target.value)}
+                    placeholder="Absolute ffuf binary path (e.g. D:\tools\ffuf.exe)"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
+                  <input
+                    aria-label="nmap binary path"
+                    value={scopeNmapPath}
+                    onChange={(e) => setScopeNmapPath(e.target.value)}
+                    placeholder="Absolute nmap binary path (e.g. C:\Program Files (x86)\Nmap\nmap.exe)"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
+                  <div className="pt-1 font-mono text-[10px] uppercase tracking-wider text-zinc-500">Templates & Wordlists (local offline dirs)</div>
+                  <input
+                    aria-label="nuclei templates directory"
                     value={scopeTemplatesDir}
                     onChange={(e) => setScopeTemplatesDir(e.target.value)}
                     placeholder="Absolute local nuclei templates directory"
                     className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
                   />
+                  <input
+                    aria-label="ffuf wordlists directory"
+                    value={scopeWordlistsDir}
+                    onChange={(e) => setScopeWordlistsDir(e.target.value)}
+                    placeholder="Absolute local ffuf wordlists directory"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
+                  <div className="font-mono text-[9px] text-zinc-500">
+                    Note: external HTTPS scanners validate DNS before launch but retain residual connect-time DNS-rebind risk without an egress proxy; nmap uses -n with pre-resolved IPs.
+                  </div>
                 </div>
               )}
             </div>

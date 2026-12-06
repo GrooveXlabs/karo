@@ -22,6 +22,7 @@ npm run dist:win
 ## 3. Adding New Scanners or AI Tools Safely
 
 1. Every external tool invocation MUST pass `ScopeEngine.evaluateCommand()` before `spawn(..., { shell: false })`.
-2. Every network probe MUST verify `ScopeEngine.isUrlAllowed()` and write an `allow` or `block` record to `AuditLedger` (fail-closed if logging fails).
+2. Every network probe MUST verify `validateNavigationHop()` / `ScopeEngine` and write an `allow` or `block` record to `AuditLedger` (fail-closed if logging fails).
 3. Any untrusted target HTTP response passed to an LLM prompt MUST go through `redactSecrets()` and `wrapUntrustedPayload()` first (OWASP LLM01 containment).
-4. Never commit `.karo/`, `.env`, or API tokens. Credentials belong strictly in environment variables (`AIROUTER_API_KEY`) or Electron `safeStorage` DPAPI vault.
+4. Findings persistence MUST use atomic temp+rename writes (`findingsStore.ts`), per-finding verification locking (`withFindingVerifyLock`), and deterministic verification via `verifyRunner.ts` (never LLM self-attestation).
+5. Never commit `.karo/`, `.env`, or API tokens. Credentials belong strictly in environment variables (`AIROUTER_API_KEY`) or Electron `safeStorage` DPAPI vault.

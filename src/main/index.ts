@@ -785,6 +785,7 @@ function registerIpc(): void {
       scannerMode: ScannerModeSchema.optional(),
       scannerBinaries: ScannerBinariesSchema.optional(),
       nucleiTemplatesDir: z.string().min(3).optional(),
+      ffufWordlistsDir: z.string().min(3).optional(),
     })
     .strict();
 
@@ -793,6 +794,34 @@ function registerIpc(): void {
     const next = runtime.updateScope(patch);
     emitPolicyChanged();
     return next;
+  });
+
+  const VerifyFindingSchema = z
+    .object({
+      findingId: z.string().min(1).max(120),
+      mode: z.enum(['baseline', 'replay']),
+      accessMode: z.enum(['read-only', 'workspace', 'full']),
+      worktreeSlug: z.string().min(2).max(48).optional(),
+    })
+    .strict();
+
+  handle('karo:verify-finding', async (_e, rawReq: unknown) => {
+    const req = VerifyFindingSchema.parse(rawReq);
+    const outcome = await runtime.verifyFindingPatch({
+      findingId: req.findingId,
+      mode: req.mode,
+      accessMode: req.accessMode,
+      worktreeSlug: req.worktreeSlug,
+      actor: 'desktop-ui',
+    });
+    mainWindow?.webContents.send('karo:findings', runtime.getFindings());
+    return {
+      ok: outcome.ok,
+      blocked: outcome.blocked,
+      finding: outcome.finding,
+      error: outcome.error,
+      nextCommand: outcome.nextCommand,
+    };
   });
 
   handle('karo:evidence-export', async () => {

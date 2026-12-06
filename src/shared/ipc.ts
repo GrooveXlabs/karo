@@ -92,8 +92,21 @@ export interface KaroDesktopApi {
       scannerMode: ScannerMode;
       scannerBinaries: ScannerBinaries;
       nucleiTemplatesDir?: string;
+      ffufWordlistsDir?: string;
     }>
   ) => Promise<ScopeConfig>;
+  verifyFinding: (req: {
+    findingId: string;
+    mode: 'baseline' | 'replay';
+    accessMode: AccessMode;
+    worktreeSlug?: string;
+  }) => Promise<{
+    ok: boolean;
+    blocked: boolean;
+    finding: FindingItem;
+    error?: string;
+    nextCommand?: string;
+  }>;
   exportEvidenceBundle: () => Promise<EvidenceExportResult>;
   confirmCloudEgress: (acceptedWarning: boolean) => Promise<{ cloudEgressOptedIn: boolean }>;
   revokeApprovalGrants: () => Promise<{ revoked: number }>;

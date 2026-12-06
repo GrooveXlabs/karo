@@ -33,7 +33,7 @@ export async function validateNavigationHop(
   rawUrl: string,
   engine: ScopeEngine,
   dnsLookup: DnsLookupFn = defaultDnsLookup
-): Promise<ScopeDecision & { origin?: string; parsedUrl?: URL }> {
+): Promise<ScopeDecision & { origin?: string; parsedUrl?: URL; resolvedIps?: string[] }> {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     return { allowed: false, reason: 'Empty URL rejected.' };
@@ -56,7 +56,10 @@ export async function validateNavigationHop(
   }
 
   const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (net.isIP(host) === 0) {
+  const resolvedIps: string[] = [];
+  if (net.isIP(host) !== 0) {
+    resolvedIps.push(host);
+  } else {
     let resolved: Array<{ address: string }>;
     try {
       resolved = await dnsLookup(host);
@@ -84,6 +87,7 @@ export async function validateNavigationHop(
           reason: `DNS rebinding / SSRF protection blocked resolved private/loopback IP (${record.address}) for ${host}.`,
         };
       }
+      resolvedIps.push(record.address);
     }
   }
 
@@ -93,6 +97,7 @@ export async function validateNavigationHop(
     normalizedTarget: parsed.hostname.toLowerCase(),
     origin: parsed.origin,
     parsedUrl: parsed,
+    resolvedIps,
   };
 }
 

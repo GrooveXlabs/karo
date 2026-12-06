@@ -6,6 +6,7 @@ const api: KaroDesktopApi = {
   selectWorkspace: () => ipcRenderer.invoke('karo:select-workspace'),
   saveScope: (patch) => ipcRenderer.invoke('karo:save-scope', patch),
   exportEvidenceBundle: () => ipcRenderer.invoke('karo:evidence-export'),
+  verifyFinding: (req) => ipcRenderer.invoke('karo:verify-finding', req),
   confirmCloudEgress: (acceptedWarning) => ipcRenderer.invoke('karo:confirm-cloud-egress', acceptedWarning),
   revokeApprovalGrants: () => ipcRenderer.invoke('karo:revoke-grants'),
   respondApproval: (decision) => ipcRenderer.invoke('karo:approval-respond', decision),

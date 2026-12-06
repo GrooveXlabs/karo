@@ -210,12 +210,25 @@ function buildMarkdown(input: {
   if (input.findings.length === 0) {
     lines.push('_No findings recorded._');
   } else {
-    lines.push('| Severity | Title | Target | PoC verified | Test |');
-    lines.push('| --- | --- | --- | --- | --- |');
+    lines.push('| Severity | Title | Target | Verification | PoC verified | Test |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
     for (const f of input.findings) {
       const title = safeMarkdown(f.title, 160);
       const target = safeMarkdown(f.target, 200);
-      lines.push(`| ${f.severity} | ${title} | ${target} | ${f.pocVerified ? 'yes' : 'no'} | ${f.testStatus} |`);
+      const status = safeMarkdown(f.verificationStatus ?? 'open', 30);
+      lines.push(`| ${f.severity} | ${title} | ${target} | ${status} | ${f.pocVerified ? 'yes' : 'no'} | ${f.testStatus} |`);
+    }
+    const withHistory = input.findings.filter((f) => (f.verificationHistory?.length ?? 0) > 0);
+    if (withHistory.length > 0) {
+      lines.push('');
+      lines.push('### Verification Timeline');
+      for (const f of withHistory) {
+        for (const h of f.verificationHistory ?? []) {
+          lines.push(
+            `- \`${safeMarkdown(f.id, 60)}\` [${safeMarkdown(h.mode, 20)}/${safeMarkdown(h.kind, 24)}] -> \`${safeMarkdown(h.statusAfter, 20)}\` (${h.passed ? 'PASS' : 'FAIL'}): ${safeMarkdown(h.summary, 140)}`
+          );
+        }
+      }
     }
   }
   lines.push('');
@@ -260,6 +273,7 @@ function buildHtml(input: {
         <td><span class="sev sev-${htmlEscape(f.severity)}">${htmlEscape(f.severity)}</span></td>
         <td>${htmlEscape(f.title)}</td>
         <td><code>${htmlEscape(f.target)}</code></td>
+        <td>${htmlEscape(f.verificationStatus ?? 'open')}</td>
         <td>${f.pocVerified ? 'Yes' : 'No'}</td>
         <td>${htmlEscape(f.testStatus)}</td>
       </tr>`
@@ -332,7 +346,7 @@ function buildHtml(input: {
     input.findings.length === 0
       ? '<p class="verify">No findings recorded.</p>'
       : `<table>
-    <tr><th>Severity</th><th>Title</th><th>Target</th><th>PoC verified</th><th>Test</th></tr>
+    <tr><th>Severity</th><th>Title</th><th>Target</th><th>Verification</th><th>PoC verified</th><th>Test</th></tr>
     ${findingRows}
   </table>`
   }

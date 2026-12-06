@@ -12,7 +12,7 @@ export type ScreenshotEgress = z.infer<typeof ScreenshotEgressSchema>;
 export const RiskClassSchema = z.enum(['read', 'submit', 'destructive', 'credential', 'egress', 'scan']);
 export type RiskClass = z.infer<typeof RiskClassSchema>;
 
-export const BrowserActionClassSchema = z.enum(['navigate', 'click', 'type', 'submit', 'screenshot', 'scan']);
+export const BrowserActionClassSchema = z.enum(['navigate', 'click', 'type', 'submit', 'screenshot', 'scan', 'verify']);
 export type BrowserActionClass = z.infer<typeof BrowserActionClassSchema>;
 
 export const ApprovalPromptSchema = z.object({
@@ -52,11 +52,16 @@ export type EffortLevel = z.infer<typeof EffortLevelSchema>;
 export const ScannerModeSchema = z.enum(['off', 'presets']);
 export type ScannerMode = z.infer<typeof ScannerModeSchema>;
 
+export const ScannerIdSchema = z.enum(['httpx', 'nuclei', 'ffuf', 'nmap']);
+export type ScannerId = z.infer<typeof ScannerIdSchema>;
+
 /** Absolute paths only: PATH resolution is rejected to avoid binary name collisions (e.g. Python httpx). */
 export const ScannerBinariesSchema = z
   .object({
     httpx: z.string().min(3).optional(),
     nuclei: z.string().min(3).optional(),
+    ffuf: z.string().min(3).optional(),
+    nmap: z.string().min(3).optional(),
   })
   .default({});
 export type ScannerBinaries = z.infer<typeof ScannerBinariesSchema>;
@@ -73,6 +78,7 @@ export const ScopeConfigSchema = z.object({
   scannerMode: ScannerModeSchema.default('off'),
   scannerBinaries: ScannerBinariesSchema,
   nucleiTemplatesDir: z.string().min(3).optional(),
+  ffufWordlistsDir: z.string().min(3).optional(),
   createdAt: z.string(),
 });
 export type ScopeConfig = z.infer<typeof ScopeConfigSchema>;
@@ -106,6 +112,49 @@ export const HeaderAuditReportSchema = z.object({
 });
 export type HeaderAuditReport = z.infer<typeof HeaderAuditReportSchema>;
 
+export const VerificationStatusSchema = z.enum(['open', 'patched', 'verified', 'regression']);
+export type VerificationStatus = z.infer<typeof VerificationStatusSchema>;
+
+export const HttpPocExpectationSchema = z.object({
+  status: z.union([z.number().int().min(100).max(599), z.array(z.number().int().min(100).max(599)).min(1)]).optional(),
+  bodyIncludes: z.string().max(500).optional(),
+  bodyExcludes: z.string().max(500).optional(),
+  headerName: z.string().max(120).optional(),
+  headerValueIncludes: z.string().max(300).optional(),
+});
+
+export const PocSpecSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('http_poc'),
+    method: z.enum(['GET', 'HEAD', 'POST']).default('GET'),
+    url: z.string().url(),
+    headers: z.record(z.string(), z.string()).optional(),
+    body: z.string().max(16_384).optional(),
+    expectVulnerable: HttpPocExpectationSchema,
+    expectPatched: HttpPocExpectationSchema,
+  }),
+  z.object({
+    kind: z.literal('worktree_command'),
+    command: z.string().min(1).max(500),
+    expectVulnerableExit: z.number().int().optional(),
+    expectPatchedExit: z.number().int().default(0),
+    stdoutIncludes: z.string().max(500).optional(),
+  }),
+]);
+export type PocSpec = z.infer<typeof PocSpecSchema>;
+
+export const VerificationResultRecordSchema = z.object({
+  mode: z.enum(['baseline', 'replay']),
+  kind: z.enum(['http_poc', 'worktree_command']),
+  passed: z.boolean(),
+  statusAfter: VerificationStatusSchema,
+  summary: z.string(),
+  worktreeSlug: z.string().optional(),
+  diffSha256: z.string().optional(),
+  executedAt: z.string(),
+});
+export type VerificationResultRecord = z.infer<typeof VerificationResultRecordSchema>;
+
 export const FindingItemSchema = z.object({
   id: z.string(),
   severity: z.enum(['CRIT', 'HIGH', 'MED', 'LOW', 'INFO']),
@@ -115,8 +164,14 @@ export const FindingItemSchema = z.object({
   pocCommand: z.string(),
   pocVerified: z.boolean(),
   worktreeBranch: z.string().optional(),
+  worktreeSlug: z.string().optional(),
   diffSummary: z.string().optional(),
   testStatus: z.enum(['pending', 'passed', 'failed']).default('pending'),
+  verificationStatus: VerificationStatusSchema.default('open'),
+  pocSpec: PocSpecSchema.optional(),
+  baselineResult: VerificationResultRecordSchema.optional(),
+  replayResult: VerificationResultRecordSchema.optional(),
+  verificationHistory: z.array(VerificationResultRecordSchema).default([]),
   createdAt: z.string().optional(),
 });
 export type FindingItem = z.infer<typeof FindingItemSchema>;

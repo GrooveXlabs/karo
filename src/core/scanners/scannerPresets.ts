@@ -10,8 +10,22 @@
 import type { ScopeEngine } from '@core/scope/scopeEngine';
 import { redactSecrets, redactUrl } from '@core/security/sanitizer';
 
-export const SCANNER_IDS = ['httpx', 'nuclei'] as const;
+export const SCANNER_IDS = ['httpx', 'nuclei', 'ffuf', 'nmap'] as const;
 export type ScannerId = (typeof SCANNER_IDS)[number];
+
+export const FFUF_LIMITS = {
+  maxRateLimit: 20,
+  maxThreads: 10,
+  maxWordlistLines: 5_000,
+  maxWordlistBytes: 5 * 1024 * 1024,
+} as const;
+
+export const NMAP_LIMITS = {
+  maxHosts: 16,
+  maxPorts: 100,
+  maxRate: 50,
+  hostTimeoutSec: 15,
+} as const;
 
 export const NUCLEI_SEVERITIES = ['info', 'low', 'medium', 'high', 'critical'] as const;
 export type NucleiSeverity = (typeof NUCLEI_SEVERITIES)[number];
@@ -33,7 +47,95 @@ export const SCANNER_LIMITS = {
 } as const;
 
 export function isScannerId(value: unknown): value is ScannerId {
-  return value === 'httpx' || value === 'nuclei';
+  return value === 'httpx' || value === 'nuclei' || value === 'ffuf' || value === 'nmap';
+}
+
+/** Ensures ffuf FUZZ placeholder is strictly in path/query, never scheme/host/port. */
+export function normalizeFfufTarget(raw: string): { ok: true; url: string } | { ok: false; reason: string } {
+  const base = normalizeScanTarget(raw);
+  if (!base.ok) return base;
+  const parsed = new URL(base.url);
+  if (parsed.hostname.toUpperCase().includes('FUZZ')) {
+    return { ok: false, reason: 'FUZZ placeholder is forbidden in scheme, host, or port.' };
+  }
+  if (!parsed.pathname.includes('FUZZ') && !parsed.search.includes('FUZZ')) {
+    parsed.pathname = parsed.pathname.endsWith('/') ? `${parsed.pathname}FUZZ` : `${parsed.pathname}/FUZZ`;
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+/** Parses comma-separated port numbers/ranges and enforces total expanded port count <= 100. */
+export function expandBoundedPorts(spec: string): { ok: true; portsArg: string; count: number } | { ok: false; reason: string } {
+  const trimmed = spec.trim();
+  if (!trimmed) return { ok: false, reason: 'Empty port specification.' };
+  const parts = trimmed.split(',').map((p) => p.trim()).filter(Boolean);
+  let total = 0;
+  for (const part of parts) {
+    const rangeMatch = /^(\d{1,5})-(\d{1,5})$/.exec(part);
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      if (start < 1 || end > 65535 || start > end) {
+        return { ok: false, reason: `Invalid port range '${part}'.` };
+      }
+      total += end - start + 1;
+    } else if (/^\d{1,5}$/.test(part)) {
+      const port = Number(part);
+      if (port < 1 || port > 65535) {
+        return { ok: false, reason: `Invalid port '${part}'.` };
+      }
+      total += 1;
+    } else {
+      return { ok: false, reason: `Malformed port token '${part}'.` };
+    }
+    if (total > NMAP_LIMITS.maxPorts) {
+      return { ok: false, reason: `Expanded port count exceeds cap of ${NMAP_LIMITS.maxPorts}.` };
+    }
+  }
+  return { ok: true, portsArg: parts.join(','), count: total };
+}
+
+function ipv4ToInt(ip: string): number {
+  return ip.split('.').reduce((acc, oct) => ((acc << 8) + Number(oct)) >>> 0, 0);
+}
+
+function intToIpv4(num: number): string {
+  return [(num >>> 24) & 255, (num >>> 16) & 255, (num >>> 8) & 255, num & 255].join('.');
+}
+
+/** Normalizes nmap hostnames, IPs, and /28-/32 IPv4 CIDRs into individual targets (<= 16 hosts). */
+export function normalizeNmapTargets(rawTargets: string[]): { ok: true; targets: string[] } | { ok: false; reason: string } {
+  const expanded: string[] = [];
+  for (const raw of rawTargets) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed.includes('://') || trimmed.includes('@')) {
+      return { ok: false, reason: `nmap target must be a hostname, IP, or /28-/32 CIDR (got '${trimmed}').` };
+    }
+    const cidrMatch = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(trimmed);
+    if (cidrMatch) {
+      const prefix = Number(cidrMatch[2]);
+      if (prefix < 28 || prefix > 32) {
+        return { ok: false, reason: `nmap CIDR '${trimmed}' must be /28 to /32 (max 16 hosts).` };
+      }
+      const baseInt = ipv4ToInt(cidrMatch[1] ?? '0.0.0.0');
+      const count = 1 << (32 - prefix);
+      const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
+      const network = (baseInt & mask) >>> 0;
+      for (let i = 0; i < count; i += 1) {
+        expanded.push(intToIpv4((network + i) >>> 0));
+      }
+    } else {
+      expanded.push(trimmed.toLowerCase());
+    }
+    if (expanded.length > NMAP_LIMITS.maxHosts) {
+      return { ok: false, reason: `Expanded nmap targets exceed cap of ${NMAP_LIMITS.maxHosts} hosts.` };
+    }
+  }
+  if (expanded.length === 0) {
+    return { ok: false, reason: 'At least one valid nmap target is required.' };
+  }
+  return { ok: true, targets: Array.from(new Set(expanded)) };
 }
 
 /**
@@ -96,8 +198,10 @@ export interface ScannerLaunchContext {
   rateLimit: number;
   timeoutSec: number;
   severities: readonly NucleiSeverity[];
-  /** Required for nuclei: an existing local templates directory; templates are never downloaded. */
+  /** Required for nuclei templates dir, ffuf wordlist file path, or nmap bounded port spec. */
   templatesDir?: string;
+  /** Pass -6 for IPv6-only nmap invocations (never mixed with IPv4). */
+  nmapIpv6?: boolean;
 }
 
 /**
@@ -121,6 +225,44 @@ export function buildScannerArgs(scanner: ScannerId, ctx: ScannerLaunchContext):
 
   if (scanner === 'httpx') {
     return ['-json', ...common, '-threads', '5', '-no-stdin'];
+  }
+
+  if (scanner === 'ffuf') {
+    if (!ctx.templatesDir) {
+      throw new Error('ffuf preset requires a validated wordlist file path.');
+    }
+    const rate = Math.min(ctx.rateLimit, FFUF_LIMITS.maxRateLimit);
+    // Omit -r intentionally so ffuf never follows unvalidated redirects.
+    return [
+      '-u',
+      ctx.targetFile,
+      '-w',
+      ctx.templatesDir,
+      '-X',
+      'GET',
+      '-rate',
+      String(rate),
+      '-t',
+      String(FFUF_LIMITS.maxThreads),
+      '-timeout',
+      String(ctx.timeoutSec),
+      '-json',
+      '-s',
+    ];
+  }
+
+  if (scanner === 'nmap') {
+    const args = ['-sT', '-n', '-Pn', '--max-rate', String(NMAP_LIMITS.maxRate), '--host-timeout', `${NMAP_LIMITS.hostTimeoutSec}s`, '-oX', '-'];
+    if (ctx.nmapIpv6) {
+      args.push('-6');
+    }
+    if (ctx.templatesDir) {
+      args.push('-p', ctx.templatesDir);
+    } else {
+      args.push('--top-ports', '100');
+    }
+    args.push('-iL', ctx.targetFile);
+    return args;
   }
 
   if (!ctx.templatesDir) {
@@ -255,18 +397,20 @@ export interface ScanSummary {
 export function summarizeScanRecords(
   records: readonly ScanRecord[],
   engine: ScopeEngine,
-  maxResults: number = SCANNER_LIMITS.maxModelResults
+  maxResults: number = SCANNER_LIMITS.maxModelResults,
+  ipToHostMap?: Map<string, string>
 ): ScanSummary {
   const results: ScanResultSummary[] = [];
   let outOfScopeCount = 0;
   let omittedCount = 0;
 
   for (const record of records) {
-    const candidate = record.url ?? record.host;
-    if (!candidate) {
+    const rawCandidate = record.url ?? record.host;
+    if (!rawCandidate) {
       outOfScopeCount += 1;
       continue;
     }
+    const candidate = ipToHostMap?.get(rawCandidate) ?? rawCandidate;
     let decision;
     try {
       decision = engine.isTargetAllowed(candidate);
@@ -302,4 +446,50 @@ export function summarizeScanRecords(
   }
 
   return { results, outOfScopeCount, omittedCount };
+}
+
+/**
+ * Pure-TS bounded nmap XML extractor. Rejects DOCTYPE/ENTITY declarations before parsing
+ * and extracts only whitelisted host/address/port/state/service fields.
+ */
+export function parseNmapXml(xml: string, ipToHostMap?: Map<string, string>): ScanRecord[] {
+  if (/<!(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
+    throw new Error('Rejected nmap XML containing DOCTYPE or ENTITY declaration.');
+  }
+  const records: ScanRecord[] = [];
+  const hostBlocks = xml.match(/<host\b[\s\S]*?<\/host>/gi) ?? [];
+  for (const block of hostBlocks) {
+    if (records.length >= SCANNER_LIMITS.maxResultLines) break;
+    const addrMatch = /<address\b[^>]*addr="([^"]+)"/i.exec(block);
+    const rawAddr = addrMatch?.[1]?.trim();
+    if (!rawAddr) continue;
+    const mappedHost = ipToHostMap?.get(rawAddr) ?? rawAddr;
+    const portMatches = block.matchAll(/<port\b[^>]*protocol="([^"]+)"[^>]*portid="(\d+)"[^>]*>[\s\S]*?<state\b[^>]*state="([^"]+)"(?:[\s\S]*?<service\b[^>]*name="([^"]*)")?/gi);
+    let anyPort = false;
+    for (const pm of portMatches) {
+      if (records.length >= SCANNER_LIMITS.maxResultLines) break;
+      anyPort = true;
+      const proto = pm[1];
+      const portId = pm[2];
+      const state = pm[3];
+      const service = pm[4] ?? 'unknown';
+      const summary = `${proto}/${portId} ${state} (${service})`;
+      records.push({
+        host: redactUrl(mappedHost).slice(0, 200),
+        templateId: `nmap-${proto}-${portId}`,
+        templateName: service.slice(0, 80),
+        severity: state === 'open' ? 'info' : undefined,
+        title: summary.slice(0, 160),
+        raw: redactSecrets(JSON.stringify({ host: mappedHost, addr: rawAddr, proto, port: Number(portId), state, service })),
+      });
+    }
+    if (!anyPort) {
+      records.push({
+        host: redactUrl(mappedHost).slice(0, 200),
+        title: `host:${mappedHost} (no open ports parsed)`,
+        raw: redactSecrets(JSON.stringify({ host: mappedHost, addr: rawAddr, ports: [] })),
+      });
+    }
+  }
+  return records;
 }

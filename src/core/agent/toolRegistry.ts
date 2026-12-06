@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -36,13 +37,20 @@ import {
   runScannerProcess,
 } from '@core/scanners/scannerRunner';
 import {
+  FFUF_LIMITS,
+  NMAP_LIMITS,
   SCANNER_LIMITS,
   buildScannerArgs,
   clampScanOptions,
+  expandBoundedPorts,
+  normalizeFfufTarget,
+  normalizeNmapTargets,
   normalizeScanTarget,
+  parseNmapXml,
   parseScannerJsonl,
   sanitizeSeverities,
   summarizeScanRecords,
+  type ScanRecord,
   type ScannerId,
 } from '@core/scanners/scannerPresets';
 import { redactSecrets, redactUrl, wrapUntrustedPayload } from '@core/security/sanitizer';
@@ -119,9 +127,18 @@ export interface ToolExecutionContext {
   scannerMode?: ScannerMode;
   scannerBinaries?: ScannerBinaries;
   nucleiTemplatesDir?: string;
+  ffufWordlistsDir?: string;
   toolVersion?: string;
   /** Injection seam for scanner process execution; defaults to the real sandboxed runner. */
   scannerExec?: ScannerExec;
+  verifyFindingPatch?: (input: {
+    findingId: string;
+    mode: 'baseline' | 'replay';
+    accessMode: AccessMode;
+    worktreeSlug?: string;
+    actor?: string;
+  }) => Promise<{ ok: boolean; blocked: boolean; finding: FindingItem; record?: { summary: string }; error?: string; nextCommand?: string }>;
+  markFindingsPatchedForWorktree?: (slug: string) => void;
   /** Re-reads the live scope engine so a scope change during an approval prompt cannot be bypassed. */
   getEngine?: () => ScopeEngine;
   engine: ScopeEngine;
@@ -308,8 +325,25 @@ export const KARO_TOOLS: ToolDefinition[] = [
           pocCommand: { type: 'string' },
           pocVerified: { type: 'boolean' },
           worktreeBranch: { type: 'string' },
+          worktreeSlug: { type: 'string' },
           diffSummary: { type: 'string' },
           testStatus: { type: 'string', enum: ['pending', 'passed', 'failed'] },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'verify_finding_patch',
+      description: 'Deterministically execute baseline or post-patch replay verification (http_poc or worktree_command) for a recorded finding.',
+      parameters: {
+        type: 'object',
+        required: ['findingId', 'mode'],
+        properties: {
+          findingId: { type: 'string', description: 'Target finding ID in .karo/findings.json.' },
+          mode: { type: 'string', enum: ['baseline', 'replay'] },
+          worktreeSlug: { type: 'string', description: 'Optional isolated worktree slug (karo/fix-<slug>).' },
         },
       },
     },
@@ -374,15 +408,15 @@ export const KARO_SCANNER_TOOLS: ToolDefinition[] = [
         type: 'object',
         required: ['scanner', 'targets'],
         properties: {
-          scanner: { type: 'string', enum: ['httpx', 'nuclei'], description: 'Preset identifier.' },
+          scanner: { type: 'string', enum: ['httpx', 'nuclei', 'ffuf', 'nmap'], description: 'Preset identifier.' },
           targets: {
             type: 'array',
             items: { type: 'string' },
-            description: `1-${SCANNER_LIMITS.maxTargets} authorized hosts or absolute http(s) URLs.`,
+            description: `1-${SCANNER_LIMITS.maxTargets} authorized hosts, IPs, or absolute http(s) URLs (ffuf: 1 URL; nmap: hosts or /28-/32 CIDRs max ${NMAP_LIMITS.maxHosts} hosts).`,
           },
           rateLimit: {
             type: 'number',
-            description: `Requests per second (1-${SCANNER_LIMITS.maxRateLimit}, clamped server-side).`,
+            description: `Requests per second (1-${SCANNER_LIMITS.maxRateLimit}, clamped server-side; ffuf capped at ${FFUF_LIMITS.maxRateLimit}).`,
           },
           timeoutSec: {
             type: 'number',
@@ -392,6 +426,14 @@ export const KARO_SCANNER_TOOLS: ToolDefinition[] = [
             type: 'array',
             items: { type: 'string', enum: ['info', 'low', 'medium', 'high', 'critical'] },
             description: 'nuclei only; defaults to all severities.',
+          },
+          wordlist: {
+            type: 'string',
+            description: 'ffuf only; relative filename inside configured ffufWordlistsDir (<= 5000 lines, non-symlink).',
+          },
+          ports: {
+            type: 'string',
+            description: `nmap only; bounded comma-separated ports/ranges (total expanded ports <= ${NMAP_LIMITS.maxPorts}).`,
           },
         },
       },
@@ -472,13 +514,22 @@ const RecordFindingArgs = z.object({
   pocCommand: z.string().min(1).max(400),
   pocVerified: z.boolean(),
   worktreeBranch: z.string().max(100).optional(),
+  worktreeSlug: z.string().min(2).max(48).optional(),
   diffSummary: z.string().max(500).optional(),
   testStatus: FindingItemSchema.shape.testStatus.optional(),
 });
 
+const VerifyFindingArgs = z
+  .object({
+    findingId: z.string().min(1).max(120),
+    mode: z.enum(['baseline', 'replay']),
+    worktreeSlug: z.string().min(2).max(48).optional(),
+  })
+  .strict();
+
 const ScanArgs = z
   .object({
-    scanner: z.enum(['httpx', 'nuclei']),
+    scanner: z.enum(['httpx', 'nuclei', 'ffuf', 'nmap']),
     targets: z
       .array(z.string().min(1).max(SCANNER_LIMITS.maxTargetLength))
       .min(1)
@@ -495,6 +546,8 @@ const ScanArgs = z
       .min(1)
       .max(5)
       .optional(),
+    wordlist: z.string().min(1).max(200).optional(),
+    ports: z.string().min(1).max(200).optional(),
   })
   .strict();
 
@@ -589,6 +642,8 @@ export async function executeScopedTool(
       return handleGetWorktreeDiff(ctx, parsedJson);
     case 'record_finding':
       return handleRecordFinding(ctx, parsedJson);
+    case 'verify_finding_patch':
+      return handleVerifyFindingPatch(ctx, parsedJson);
     case 'run_scoped_scanner':
       return handleRunScopedScanner(ctx, parsedJson);
     default:
@@ -1350,6 +1405,9 @@ function handleWriteWorktreeFile(ctx: ToolExecutionContext, raw: unknown): ToolE
 
     fs.mkdirSync(path.dirname(containment.normalizedTarget), { recursive: true });
     fs.writeFileSync(containment.normalizedTarget, parsed.data.content, 'utf8');
+    if (ctx.worktrees.hasDiffChanges(parsed.data.slug)) {
+      ctx.markFindingsPatchedForWorktree?.(parsed.data.slug);
+    }
     return allowOutcome(
       ctx,
       'worktree.write',
@@ -1403,10 +1461,13 @@ function handleRecordFinding(ctx: ToolExecutionContext, raw: unknown): ToolExecu
     target: redactSecrets(parsed.data.target),
     description: parsed.data.description ? redactSecrets(parsed.data.description) : undefined,
     pocCommand: redactSecrets(parsed.data.pocCommand),
-    pocVerified: parsed.data.pocVerified,
+    // Never allow LLM self-attestation; deterministic verify_finding_patch owns verification state.
+    pocVerified: false,
+    verificationStatus: 'open',
     worktreeBranch: parsed.data.worktreeBranch,
+    worktreeSlug: parsed.data.worktreeSlug ?? parsed.data.worktreeBranch?.replace(/^karo\/fix-/, ''),
     diffSummary: parsed.data.diffSummary ? redactSecrets(parsed.data.diffSummary) : undefined,
-    testStatus: parsed.data.testStatus ?? 'pending',
+    testStatus: 'pending',
     createdAt: new Date().toISOString(),
   });
 
@@ -1421,13 +1482,93 @@ function handleRecordFinding(ctx: ToolExecutionContext, raw: unknown): ToolExecu
   );
 }
 
+async function handleVerifyFindingPatch(ctx: ToolExecutionContext, raw: unknown): Promise<ToolExecutionOutcome> {
+  const parsed = VerifyFindingArgs.safeParse(raw);
+  if (!parsed.success) return blockOutcome(ctx, 'verify.patch', 'invalid', parsed.error.message);
+  if (!ctx.verifyFindingPatch) {
+    return blockOutcome(ctx, 'verify.patch', parsed.data.findingId, 'Deterministic verification runner unavailable in this context.');
+  }
+
+  const outcome = await ctx.verifyFindingPatch({
+    findingId: parsed.data.findingId,
+    mode: parsed.data.mode,
+    accessMode: ctx.accessMode,
+    worktreeSlug: parsed.data.worktreeSlug,
+    actor: 'agent',
+  });
+  if (outcome.blocked) {
+    return blockOutcome(ctx, `verify.${parsed.data.mode}`, parsed.data.findingId, outcome.error ?? 'Verification blocked.');
+  }
+  const summary = `${parsed.data.findingId} -> ${outcome.finding.verificationStatus} (${outcome.record?.summary ?? ''})`;
+  return {
+    ok: outcome.ok,
+    blocked: false,
+    target: parsed.data.findingId,
+    summary: redactSecrets(summary),
+    output: redactSecrets(JSON.stringify(outcome)),
+  };
+}
+
+function resolveContainedWordlist(
+  wordlistsDir: string | undefined,
+  rawWordlist: string
+): { ok: true; path: string; lines: number } | { ok: false; reason: string } {
+  if (!wordlistsDir) {
+    return {
+      ok: false,
+      reason: 'No ffufWordlistsDir configured; wordlists are never downloaded automatically. Run `karo scope scanners --wordlists <abs-dir>`.',
+    };
+  }
+  if (!path.isAbsolute(wordlistsDir)) {
+    return { ok: false, reason: 'ffufWordlistsDir must be an absolute operator path.' };
+  }
+  let dirLstat: fs.Stats;
+  try {
+    dirLstat = fs.lstatSync(wordlistsDir);
+  } catch {
+    return { ok: false, reason: `ffufWordlistsDir not found at '${wordlistsDir}'.` };
+  }
+  if (dirLstat.isSymbolicLink() || !dirLstat.isDirectory()) {
+    return { ok: false, reason: `ffufWordlistsDir must be a non-symlink directory: '${wordlistsDir}'.` };
+  }
+
+  const check = checkDirectoryContainment(wordlistsDir, rawWordlist);
+  if (!check.allowed || !check.normalizedTarget) {
+    return { ok: false, reason: check.reason };
+  }
+  let fileLstat: fs.Stats;
+  try {
+    fileLstat = fs.lstatSync(check.normalizedTarget);
+  } catch {
+    return { ok: false, reason: `Wordlist '${rawWordlist}' not found inside ffufWordlistsDir.` };
+  }
+  if (fileLstat.isSymbolicLink() || !fileLstat.isFile()) {
+    return { ok: false, reason: `Wordlist must be a regular non-symlink file inside ffufWordlistsDir.` };
+  }
+  if (fileLstat.size > FFUF_LIMITS.maxWordlistBytes) {
+    return {
+      ok: false,
+      reason: `Wordlist exceeds ${FFUF_LIMITS.maxWordlistBytes} byte cap (${fileLstat.size} bytes).`,
+    };
+  }
+  const content = fs.readFileSync(check.normalizedTarget, 'utf8');
+  const lines = content.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length === 0 || lines.length > FFUF_LIMITS.maxWordlistLines) {
+    return {
+      ok: false,
+      reason: `Wordlist must contain 1-${FFUF_LIMITS.maxWordlistLines} non-empty lines (found ${lines.length}).`,
+    };
+  }
+  return { ok: true, path: check.normalizedTarget, lines: lines.length };
+}
+
 async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): Promise<ToolExecutionOutcome> {
   if ((ctx.scannerMode ?? 'off') !== 'presets') {
     return blockOutcome(
       ctx,
       'scan.run',
       'policy',
-      "Scoped scanners are disabled. Set scannerMode to 'presets' and configure absolute httpx/nuclei binary paths."
+      "Scoped scanners are disabled. Set scannerMode to 'presets' and configure absolute scanner binary paths."
     );
   }
 
@@ -1445,32 +1586,14 @@ async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): 
   if (scanner !== 'nuclei' && parsed.data.severities) {
     return blockOutcome(ctx, 'scan.run', scanner, 'Severity filters are only valid for the nuclei preset.');
   }
+  if (scanner !== 'ffuf' && parsed.data.wordlist) {
+    return blockOutcome(ctx, 'scan.run', scanner, 'wordlist parameter is only valid for the ffuf preset.');
+  }
+  if (scanner !== 'nmap' && parsed.data.ports) {
+    return blockOutcome(ctx, 'scan.run', scanner, 'ports parameter is only valid for the nmap preset.');
+  }
 
   const engine = ctx.getEngine?.() ?? ctx.engine;
-  const normalized: string[] = [];
-  for (const rawTarget of parsed.data.targets) {
-    const norm = normalizeScanTarget(rawTarget);
-    if (!norm.ok) return blockOutcome(ctx, 'scan.run', rawTarget, norm.reason);
-    if (normalized.includes(norm.url)) continue;
-
-    const decision = engine.isTargetAllowed(norm.url);
-    if (!decision.allowed) {
-      return blockOutcome(ctx, 'scan.run', norm.url, `Scan target rejected by scope: ${decision.reason}`);
-    }
-    const hop = await validateNavigationHop(norm.url, engine, ctx.dnsLookup);
-    if (!hop.allowed) {
-      return blockOutcome(ctx, 'scan.run', norm.url, `Scan target failed DNS/SSRF validation: ${hop.reason}`);
-    }
-    normalized.push(norm.url);
-  }
-  if (normalized.length === 0) {
-    return blockOutcome(ctx, 'scan.run', 'targets', 'No unique in-scope targets remain after validation.');
-  }
-
-  const opts = clampScanOptions(parsed.data);
-  const severities = sanitizeSeverities(parsed.data.severities);
-  const origin = new URL(normalized[0]!).origin;
-
   const exec = ctx.scannerExec ?? {
     resolveBinary: resolveScannerBinary,
     run: runScannerProcess,
@@ -1480,6 +1603,256 @@ async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): 
   if (!binary.ok) {
     return blockOutcome(ctx, 'scan.run', scanner, binary.reason);
   }
+
+  const opts = clampScanOptions(parsed.data);
+  const severities = sanitizeSeverities(parsed.data.severities);
+
+  // Branch A: ffuf single-URL non-redirect directory fuzzing preset
+  if (scanner === 'ffuf') {
+    if (parsed.data.targets.length !== 1) {
+      return blockOutcome(ctx, 'scan.run', 'ffuf', 'ffuf preset accepts exactly 1 target URL to bound total requests <= 5000.');
+    }
+    if (!parsed.data.wordlist) {
+      return blockOutcome(ctx, 'scan.run', 'ffuf', 'ffuf preset requires a wordlist filename inside ffufWordlistsDir.');
+    }
+    const wl = resolveContainedWordlist(ctx.ffufWordlistsDir, parsed.data.wordlist);
+    if (!wl.ok) return blockOutcome(ctx, 'scan.run', parsed.data.wordlist, wl.reason);
+
+    const ffufUrl = normalizeFfufTarget(parsed.data.targets[0]!);
+    if (!ffufUrl.ok) return blockOutcome(ctx, 'scan.run', parsed.data.targets[0]!, ffufUrl.reason);
+    const urlCheck = engine.isTargetAllowed(ffufUrl.url);
+    if (!urlCheck.allowed) return blockOutcome(ctx, 'scan.run', ffufUrl.url, urlCheck.reason);
+    const hopCheck = await validateNavigationHop(ffufUrl.url, engine, ctx.dnsLookup);
+    if (!hopCheck.allowed) return blockOutcome(ctx, 'scan.run', ffufUrl.url, hopCheck.reason);
+
+    const origin = new URL(ffufUrl.url).origin;
+    if (!ctx.approvalGate) {
+      return blockOutcome(ctx, 'scan.run', origin, 'ApprovalGate required for ffuf scanning; denied fail-closed.');
+    }
+    const approval = await ctx.approvalGate.requestApproval({
+      origin,
+      actionClass: 'scan',
+      riskClass: 'scan',
+      summary: `Run ffuf (${wl.lines} words, rate<=${Math.min(opts.rateLimit, FFUF_LIMITS.maxRateLimit)}/s) against ${ffufUrl.url}`,
+    });
+    if (!approval.approved) return blockOutcome(ctx, 'scan.run', origin, approval.reason);
+
+    const liveEngine = ctx.getEngine?.() ?? ctx.engine;
+    const rehop = await validateNavigationHop(ffufUrl.url, liveEngine, ctx.dnsLookup);
+    if (!rehop.allowed) return blockOutcome(ctx, 'scan.run', ffufUrl.url, rehop.reason);
+
+    const runId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const runDir = path.join(ctx.repoRoot, '.karo', 'evidence', 'scans', runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const args = buildScannerArgs('ffuf', {
+      targetFile: ffufUrl.url,
+      rateLimit: Math.min(opts.rateLimit, FFUF_LIMITS.maxRateLimit),
+      timeoutSec: opts.timeoutSec,
+      severities,
+      templatesDir: wl.path,
+    });
+    const version = await exec.probeVersion(binary.binary.path, 'ffuf');
+    ctx.ledger.append({
+      actor: 'agent',
+      action: 'scan.start',
+      target: origin,
+      decision: 'allow',
+      reason: `runId=${runId} ffuf ${version} binarySha256=${binary.binary.sha256.slice(0, 16)} words=${wl.lines}`,
+    });
+    const result = await exec.run({
+      binaryPath: binary.binary.path,
+      args,
+      cwd: runDir,
+      timeoutMs: SCANNER_LIMITS.defaultProcessTimeoutMs,
+      signal: ctx.signal,
+    });
+    const parsedOutput = parseScannerJsonl(result.stdout);
+    const summary = summarizeScanRecords(parsedOutput.records, liveEngine);
+    fs.writeFileSync(path.join(runDir, 'command.json'), JSON.stringify({ scanner, version, binarySha256: binary.binary.sha256, wordlistLines: wl.lines, exitCode: result.exitCode, timedOut: result.timedOut, aborted: result.aborted, outputCapExceeded: result.outputCapExceeded }, null, 2), 'utf8');
+    fs.writeFileSync(path.join(runDir, 'results.jsonl'), parsedOutput.records.map((record) => record.raw).join('\n'), 'utf8');
+    fs.writeFileSync(path.join(runDir, 'results.json'), JSON.stringify(summary, null, 2), 'utf8');
+    fs.writeFileSync(path.join(runDir, 'stderr.log'), redactSecrets(result.stderr).slice(0, SCANNER_LIMITS.maxStderrBytes), 'utf8');
+    const ffufFail = result.spawnError
+      ? `spawn error: ${result.spawnError}`
+      : result.timedOut
+        ? 'process timed out and was killed'
+        : result.aborted
+          ? 'process aborted by operator'
+          : result.outputCapExceeded
+            ? 'output cap exceeded and process was killed'
+            : result.exitCode !== 0 && summary.results.length === 0
+              ? `ffuf exited with code ${result.exitCode}`
+              : undefined;
+    if (ffufFail) {
+      return { ok: false, blocked: false, target: redactUrl(origin), summary: ffufFail, output: JSON.stringify({ ok: false, error: ffufFail, runId }) };
+    }
+    return allowOutcome(
+      ctx,
+      'scan.run',
+      origin,
+      `ffuf run ${runId}: ${summary.results.length} in-scope result(s), ${summary.outOfScopeCount} withheld`,
+      JSON.stringify({ ok: true, scanner, runId, results: summary.results, outOfScopeCount: summary.outOfScopeCount })
+    );
+  }
+
+  // Branch B: nmap unprivileged -sT -n connect scan with per-IP CIDR check & IPv4/-6 split
+  if (scanner === 'nmap') {
+    const nmapNorm = normalizeNmapTargets(parsed.data.targets);
+    if (!nmapNorm.ok) return blockOutcome(ctx, 'scan.run', 'nmap', nmapNorm.reason);
+
+    let portsArg: string | undefined;
+    if (parsed.data.ports) {
+      const pCheck = expandBoundedPorts(parsed.data.ports);
+      if (!pCheck.ok) return blockOutcome(ctx, 'scan.run', 'nmap', pCheck.reason);
+      portsArg = pCheck.portsArg;
+    }
+
+    const ipToHostMap = new Map<string, string>();
+    const validatedIps: string[] = [];
+    for (const targetHost of nmapNorm.targets) {
+      const scopeRes = engine.isTargetAllowed(targetHost);
+      if (!scopeRes.allowed) return blockOutcome(ctx, 'scan.run', targetHost, scopeRes.reason);
+      const syntheticUrl = net.isIPv6(targetHost) ? `http://[${targetHost}]` : `http://${targetHost}`;
+      const hop = await validateNavigationHop(syntheticUrl, engine, ctx.dnsLookup);
+      if (!hop.allowed || !hop.resolvedIps?.length) {
+        return blockOutcome(ctx, 'scan.run', targetHost, hop.reason);
+      }
+      for (const resolvedIp of hop.resolvedIps) {
+        if (!validatedIps.includes(resolvedIp)) validatedIps.push(resolvedIp);
+        if (!ipToHostMap.has(resolvedIp)) ipToHostMap.set(resolvedIp, targetHost);
+      }
+    }
+
+    const origin = `nmap://${nmapNorm.targets[0]!}`;
+    if (!ctx.approvalGate) {
+      return blockOutcome(ctx, 'scan.run', origin, 'ApprovalGate required for nmap scanning; denied fail-closed.');
+    }
+    const approval = await ctx.approvalGate.requestApproval({
+      origin,
+      actionClass: 'scan',
+      riskClass: 'scan',
+      summary: `Run nmap -sT -n against ${nmapNorm.targets.length} authorized host(s) (${portsArg ? `ports ${portsArg}` : 'top-100 ports'})`,
+    });
+    if (!approval.approved) return blockOutcome(ctx, 'scan.run', origin, approval.reason);
+
+    const liveEngine = ctx.getEngine?.() ?? ctx.engine;
+    for (const targetHost of nmapNorm.targets) {
+      const recheck = liveEngine.isTargetAllowed(targetHost);
+      if (!recheck.allowed) {
+        return blockOutcome(ctx, 'scan.run', targetHost, `Scope changed during approval; target no longer authorized: ${recheck.reason}`);
+      }
+      const syntheticUrl = net.isIPv6(targetHost) ? `http://[${targetHost}]` : `http://${targetHost}`;
+      const rehop = await validateNavigationHop(syntheticUrl, liveEngine, ctx.dnsLookup);
+      if (!rehop.allowed) {
+        return blockOutcome(ctx, 'scan.run', targetHost, `Target failed DNS/SSRF revalidation before launch: ${rehop.reason}`);
+      }
+    }
+
+    const runId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const runDir = path.join(ctx.repoRoot, '.karo', 'evidence', 'scans', runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const version = await exec.probeVersion(binary.binary.path, 'nmap');
+    ctx.ledger.append({
+      actor: 'agent',
+      action: 'scan.start',
+      target: origin,
+      decision: 'allow',
+      reason: `runId=${runId} nmap ${version} binarySha256=${binary.binary.sha256.slice(0, 16)} hosts=${validatedIps.length}`,
+    });
+
+    const v4Ips = validatedIps.filter((ip) => !net.isIPv6(ip));
+    const v6Ips = validatedIps.filter((ip) => net.isIPv6(ip));
+    const allRecords: ScanRecord[] = [];
+    const stderrParts: string[] = [];
+    let nmapFailure: string | undefined;
+    const families: Array<{ ips: string[]; isV6: boolean }> = [];
+    if (v4Ips.length > 0) families.push({ ips: v4Ips, isV6: false });
+    if (v6Ips.length > 0) families.push({ ips: v6Ips, isV6: true });
+
+    for (const batch of families) {
+      const targetFile = path.join(runDir, batch.isV6 ? 'targets-v6.txt' : 'targets-v4.txt');
+      fs.writeFileSync(targetFile, `${batch.ips.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+      const args = buildScannerArgs('nmap', {
+        targetFile,
+        rateLimit: opts.rateLimit,
+        timeoutSec: opts.timeoutSec,
+        severities,
+        templatesDir: portsArg,
+        nmapIpv6: batch.isV6,
+      });
+      const result = await exec.run({
+        binaryPath: binary.binary.path,
+        args,
+        cwd: runDir,
+        timeoutMs: SCANNER_LIMITS.defaultProcessTimeoutMs,
+        signal: ctx.signal,
+      });
+      if (result.stderr) stderrParts.push(result.stderr);
+      if (result.spawnError || result.timedOut || result.aborted || result.outputCapExceeded) {
+        nmapFailure = result.spawnError
+          ? `spawn error: ${result.spawnError}`
+          : result.timedOut
+            ? 'process timed out and was killed'
+            : result.aborted
+              ? 'process aborted by operator'
+              : 'output cap exceeded and process was killed';
+        break;
+      }
+      if (result.stdout.trim()) {
+        try {
+          allRecords.push(...parseNmapXml(result.stdout, ipToHostMap));
+        } catch (err) {
+          nmapFailure = redactSecrets(String(err));
+          break;
+        }
+      } else if (result.exitCode !== 0 && allRecords.length === 0) {
+        nmapFailure = `nmap exited with code ${result.exitCode}`;
+      }
+    }
+
+    const summary = summarizeScanRecords(allRecords, liveEngine, SCANNER_LIMITS.maxModelResults, ipToHostMap);
+    fs.writeFileSync(
+      path.join(runDir, 'command.json'),
+      JSON.stringify({ scanner, version, binarySha256: binary.binary.sha256, hostCount: validatedIps.length, ports: portsArg ?? 'top-100', failure: nmapFailure }, null, 2),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(runDir, 'results.jsonl'), allRecords.map((record) => record.raw).join('\n'), 'utf8');
+    fs.writeFileSync(path.join(runDir, 'results.json'), JSON.stringify(summary, null, 2), 'utf8');
+    fs.writeFileSync(path.join(runDir, 'stderr.log'), redactSecrets(stderrParts.join('\n')).slice(0, SCANNER_LIMITS.maxStderrBytes), 'utf8');
+    if (nmapFailure) {
+      return { ok: false, blocked: false, target: redactUrl(origin), summary: nmapFailure, output: JSON.stringify({ ok: false, error: nmapFailure, runId }) };
+    }
+    return allowOutcome(
+      ctx,
+      'scan.run',
+      origin,
+      `nmap run ${runId}: ${summary.results.length} in-scope result(s), ${summary.outOfScopeCount} withheld`,
+      JSON.stringify({ ok: true, scanner, runId, results: summary.results, outOfScopeCount: summary.outOfScopeCount })
+    );
+  }
+
+  const engine2 = engine;
+  const normalized: string[] = [];
+  for (const rawTarget of parsed.data.targets) {
+    const norm = normalizeScanTarget(rawTarget);
+    if (!norm.ok) return blockOutcome(ctx, 'scan.run', rawTarget, norm.reason);
+    if (normalized.includes(norm.url)) continue;
+
+    const decision = engine2.isTargetAllowed(norm.url);
+    if (!decision.allowed) {
+      return blockOutcome(ctx, 'scan.run', norm.url, `Scan target rejected by scope: ${decision.reason}`);
+    }
+    const hop = await validateNavigationHop(norm.url, engine2, ctx.dnsLookup);
+    if (!hop.allowed) {
+      return blockOutcome(ctx, 'scan.run', norm.url, `Scan target failed DNS/SSRF validation: ${hop.reason}`);
+    }
+    normalized.push(norm.url);
+  }
+  if (normalized.length === 0) {
+    return blockOutcome(ctx, 'scan.run', 'targets', 'No unique in-scope targets remain after validation.');
+  }
+
+  const origin = new URL(normalized[0]!).origin;
 
   let templatesDir: string | undefined;
   if (scanner === 'nuclei') {
@@ -1559,7 +1932,7 @@ async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): 
     return blockOutcome(ctx, 'scan.run', scanner, redactSecrets(String(err)));
   }
 
-  const version = await exec.probeVersion(binary.binary.path);
+  const version = await exec.probeVersion(binary.binary.path, scanner);
   const startedAt = new Date().toISOString();
   ctx.ledger.append({
     actor: 'agent',

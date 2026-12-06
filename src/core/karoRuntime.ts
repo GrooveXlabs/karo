@@ -11,7 +11,12 @@ import {
   type ScopeConfig,
 } from '@shared/schemas';
 import { runAgentLoop } from '@core/agent/agentLoop';
-import type { BrowserDriver } from '@core/agent/toolRegistry';
+import {
+  executeScopedTool,
+  type BrowserDriver,
+  type ToolExecutionContext,
+  type ToolExecutionOutcome,
+} from '@core/agent/toolRegistry';
 import { RouterClient, type LlmChatFn } from '@core/ai/routerClient';
 import { AuditLedger } from '@core/audit/auditLedger';
 import { analyzeSecurityHeaders } from '@core/browser/headerAudit';
@@ -21,6 +26,8 @@ import { WorktreeManager } from '@core/git/worktreeManager';
 import { ApprovalGate } from '@core/policy/approvalGate';
 import { ScopeEngine } from '@core/scope/scopeEngine';
 import { redactUrl, redactSecrets } from '@core/security/sanitizer';
+import { KARO_VERSION } from '@shared/version';
+import type { NucleiSeverity, ScannerId } from '@core/scanners/scannerPresets';
 
 export function getKaroDir(repoRoot: string): string {
   return path.join(repoRoot, '.karo');
@@ -148,7 +155,18 @@ export class KaroRuntime {
 
   updateScope(
     patch: Partial<
-      Pick<ScopeConfig, 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork' | 'engagementName' | 'browserCapability' | 'screenshotEgress'>
+      Pick<
+        ScopeConfig,
+        | 'allowedTargets'
+        | 'deniedTargets'
+        | 'allowPrivateNetwork'
+        | 'engagementName'
+        | 'browserCapability'
+        | 'screenshotEgress'
+        | 'scannerMode'
+        | 'scannerBinaries'
+        | 'nucleiTemplatesDir'
+      >
     >
   ): ScopeConfig {
     const prev = this.scope;
@@ -171,6 +189,15 @@ export class KaroRuntime {
         target: `capability=${this.scope.browserCapability}, egress=${this.scope.screenshotEgress}`,
         decision: 'info',
         reason: `Browser policy changed via explicit UI action (prev capability=${prev.browserCapability}, egress=${prev.screenshotEgress}).`,
+      });
+    }
+    if (prev.scannerMode !== this.scope.scannerMode) {
+      this.ledger.append({
+        actor: 'operator',
+        action: 'policy.scanner_update',
+        target: `mode=${this.scope.scannerMode}`,
+        decision: 'info',
+        reason: `Scoped scanner mode changed via explicit operator action (prev mode=${prev.scannerMode}).`,
       });
     }
     return this.scope;
@@ -197,6 +224,47 @@ export class KaroRuntime {
     this.findings.unshift(validated);
     saveFindings(this.repoRoot, this.findings);
     return validated;
+  }
+
+  /** Runs one operator-approved scanner preset without an LLM in the loop (CLI and tests). */
+  async runScopedScanner(input: {
+    scanner: ScannerId;
+    targets: string[];
+    rateLimit?: number;
+    timeoutSec?: number;
+    severities?: NucleiSeverity[];
+    signal?: AbortSignal;
+  }): Promise<ToolExecutionOutcome> {
+    const ctx: ToolExecutionContext = {
+      repoRoot: this.repoRoot,
+      accessMode: 'read-only',
+      browserCapability: this.scope.browserCapability,
+      screenshotEgress: this.scope.screenshotEgress,
+      engine: this.engine,
+      ledger: this.ledger,
+      worktrees: this.worktrees,
+      auditHeaders: (url) => this.fetchAndAuditHeaders(url),
+      addFinding: (f) => this.addFinding(f),
+      approvalGate: this.approvalGate,
+      screenshotStore: this.screenshotStore,
+      getEngine: () => this.engine,
+      scannerMode: this.scope.scannerMode,
+      scannerBinaries: this.scope.scannerBinaries,
+      nucleiTemplatesDir: this.scope.nucleiTemplatesDir,
+      toolVersion: KARO_VERSION,
+      signal: input.signal,
+    };
+    return executeScopedTool(
+      ctx,
+      'run_scoped_scanner',
+      JSON.stringify({
+        scanner: input.scanner,
+        targets: input.targets,
+        rateLimit: input.rateLimit,
+        timeoutSec: input.timeoutSec,
+        severities: input.severities,
+      })
+    );
   }
 
   /** Safely fetches and inspects headers for a scope-verified URL across manual redirects (max 5 hops, DNS/CIDR verified). */
@@ -244,6 +312,7 @@ export class KaroRuntime {
       'You are Karo, an autonomous AppSec & Patch Verification engineer.',
       `Current access mode: ${input.accessMode}.`,
       `Browser capability: ${this.scope.browserCapability}; screenshot egress: ${this.scope.screenshotEgress}.`,
+      `Scoped scanners: ${this.scope.scannerMode === 'presets' ? 'presets enabled (httpx, nuclei; fixed argv, scope revalidated, approval required per run)' : 'disabled'}.`,
       `Authorized targets: ${this.scope.allowedTargets.join(', ') || 'none (repo-only)'}.`,
       `Denied targets: ${this.scope.deniedTargets.join(', ') || 'none'}.`,
       'Use scoped tools to inspect files, audit authorized targets, test in isolated worktrees (write_worktree_file), and record verified findings (record_finding).',
@@ -267,6 +336,11 @@ export class KaroRuntime {
           worktrees: this.worktrees,
           approvalGate: this.approvalGate,
           screenshotStore: this.screenshotStore,
+          getEngine: () => this.engine,
+          scannerMode: this.scope.scannerMode,
+          scannerBinaries: this.scope.scannerBinaries,
+          nucleiTemplatesDir: this.scope.nucleiTemplatesDir,
+          toolVersion: KARO_VERSION,
           resolveSecretRef: input.resolveSecretRef,
           dnsLookup: input.dnsLookup,
           fetchFn: input.fetchFn,

@@ -13,6 +13,9 @@ Karo separates **pure domain security logic** from **Electron OS/UI bindings** s
    - `audit/auditLedger.ts`: Append-only SHA-256 hash-chained `.karo/audit.jsonl` writer and integrity verifier (`verifyAuditLedger`).
    - `browser/headerAudit.ts`: Passive HTTP header & `Set-Cookie` security analyzer (`CSP`, `HSTS`, `X-Frame-Options`, `nosniff`, `Referrer-Policy`, `CORS`, `HttpOnly/Secure/SameSite`).
    - `git/worktreeManager.ts`: Isolated `git worktree` creation, diff retrieval, and clean teardown using `execFile` (`shell: false`).
+   - `scanners/scannerPresets.ts`: Pure preset logic — target normalization, rate/timeout clamping, fixed argv construction, JSONL parsing with a field whitelist, and scope-filtered summaries.
+   - `scanners/scannerRunner.ts`: Absolute-path binary resolution + SHA-256 hashing, capped stdout/stderr, wall-clock timeout, abort support, and Windows process-tree kill.
+   - `evidence/evidenceBundle.ts`: SHA-256 file manifests, Ed25519 signing, audit-chain verification, script-free HTML/Markdown reports, and independent bundle verification with key pinning.
    - `ai/routerClient.ts`: OpenAI-compatible client restricted to HTTPS allowlisted hosts (`https://api.airouter.in/v1` or loopback `http://127.0.0.1:11434/v1` Ollama) with `redirect: 'error'` and key redaction.
 3. **`src/cli/` — Headless CLI (`karo`)**
    - Zero-Electron entry point built to `out/cli/index.js` for terminals, Docker sandboxes, and CI pipelines.

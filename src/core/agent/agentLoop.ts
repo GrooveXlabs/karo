@@ -50,7 +50,9 @@ export async function runAgentLoop(
   let hasCost = false;
   let stepCounter = 0;
 
-  const activeTools = getActiveKaroTools(deps.toolCtx.browserCapability);
+  const activeTools = getActiveKaroTools(deps.toolCtx.browserCapability, {
+    scannerMode: deps.toolCtx.scannerMode,
+  });
 
   for (let round = 1; round <= maxRounds; round++) {
     if (input.signal?.aborted) {

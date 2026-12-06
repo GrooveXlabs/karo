@@ -2,6 +2,9 @@ import path from 'node:path';
 import { KARO_MODELS } from '@shared/ipc';
 import type { AccessMode, EffortLevel } from '@shared/schemas';
 import { KaroRuntime, loadOrCreateScope } from '@core/karoRuntime';
+import { createEvidenceBundle, verifyEvidenceBundle } from '@core/evidence/evidenceBundle';
+import { NUCLEI_SEVERITIES, isScannerId, type NucleiSeverity } from '@core/scanners/scannerPresets';
+import { KARO_VERSION } from '@shared/version';
 
 function getFlagValues(args: string[], flag: string): string[] {
   const out: string[] = [];
@@ -18,19 +21,31 @@ function getFlag(args: string[], flag: string): string | undefined {
   return getFlagValues(args, flag)[0];
 }
 
+function getIntFlag(args: string[], flag: string): number | undefined {
+  const raw = getFlag(args, flag);
+  if (raw === undefined || !/^-?\d+$/.test(raw)) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) ? parsed : undefined;
+}
+
 function printUsage(): void {
-  console.log(`karo — Autonomous AppSec & Patch Verification CLI (v0.1.0)
+  console.log(`karo — Autonomous AppSec & Patch Verification CLI (v${KARO_VERSION})
 
 Usage:
   karo init [--repo <dir>] [--target <hostOrCidr>]... [--deny <hostOrCidr>]... [--allow-private]
   karo scope show [--repo <dir>]
   karo scope check <urlOrTarget> [--repo <dir>]
+  karo scope scanners [--mode off|presets] [--httpx <abs.exe>] [--nuclei <abs.exe>] [--templates <absDir>] [--repo <dir>]
+  karo scan <httpx|nuclei> <target> [--target <target>]... [--rate <1-30>] [--timeout <5-60>]
+             [--severity info,low,medium,high,critical] --confirm [--repo <dir>]
   karo headers <url> [--repo <dir>]
   karo ledger verify [--repo <dir>]
   karo findings [--repo <dir>]
   karo worktree create <slug> [--repo <dir>]
   karo worktree diff <slug> [--repo <dir>]
   karo worktree discard <slug> [--repo <dir>]
+  karo evidence export [--out <dir>] [--repo <dir>]
+  karo evidence verify <bundleDir> [--expect-key <hexPubKey>]
   karo run "<prompt>" [--mode read-only|workspace|full] [--model <slug>] [--effort low|medium|high] [--repo <dir>]
 `);
 }
@@ -88,6 +103,55 @@ async function main(): Promise<void> {
       if (!decision.allowed) process.exitCode = 2;
       return;
     }
+    if (sub === 'scanners') {
+      const mode = getFlag(argv, '--mode');
+      if (mode !== undefined && mode !== 'off' && mode !== 'presets') {
+        console.error("[karo] --mode must be 'off' or 'presets'.");
+        process.exitCode = 1;
+        return;
+      }
+      const current = rt.getScope();
+      const binaries = { ...current.scannerBinaries };
+      let changed = false;
+      for (const [flag, key] of [
+        ['--httpx', 'httpx'],
+        ['--nuclei', 'nuclei'],
+      ] as const) {
+        const value = getFlag(argv, flag);
+        if (value === undefined) continue;
+        if (!path.isAbsolute(value)) {
+          console.error(`[karo] ${flag} must be an absolute path (PATH lookup is rejected to avoid binary collisions).`);
+          process.exitCode = 1;
+          return;
+        }
+        binaries[key] = value;
+        changed = true;
+      }
+      const templates = getFlag(argv, '--templates');
+      if (templates !== undefined && !path.isAbsolute(templates)) {
+        console.error('[karo] --templates must be an absolute path to a local nuclei templates directory.');
+        process.exitCode = 1;
+        return;
+      }
+      rt.updateScope({
+        ...(mode !== undefined ? { scannerMode: mode } : {}),
+        ...(changed ? { scannerBinaries: binaries } : {}),
+        ...(templates !== undefined ? { nucleiTemplatesDir: templates } : {}),
+      });
+      const updated = rt.getScope();
+      console.log(
+        JSON.stringify(
+          {
+            scannerMode: updated.scannerMode,
+            scannerBinaries: updated.scannerBinaries,
+            nucleiTemplatesDir: updated.nucleiTemplatesDir,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
     printUsage();
     process.exitCode = 1;
     return;
@@ -108,6 +172,123 @@ async function main(): Promise<void> {
 
   if (cmd === 'findings') {
     console.log(JSON.stringify(rt.getFindings(), null, 2));
+    return;
+  }
+
+  if (cmd === 'scan') {
+    const scanner = argv[1];
+    if (!isScannerId(scanner)) {
+      printUsage();
+      process.exitCode = 1;
+      return;
+    }
+    const positional = argv[2] && !argv[2].startsWith('--') ? [argv[2]] : [];
+    const targets = [...positional, ...getFlagValues(argv, '--target')];
+    if (targets.length === 0) {
+      console.error('[karo] At least one target is required.');
+      process.exitCode = 1;
+      return;
+    }
+    if (targets.length > 20) {
+      console.error('[karo] A single scan run accepts at most 20 targets.');
+      process.exitCode = 1;
+      return;
+    }
+
+    const rateRaw = getFlag(argv, '--rate');
+    const rateLimit = getIntFlag(argv, '--rate');
+    if (rateRaw !== undefined && rateLimit === undefined) {
+      console.error('[karo] --rate must be an integer.');
+      process.exitCode = 1;
+      return;
+    }
+    const timeoutRaw = getFlag(argv, '--timeout');
+    const timeoutSec = getIntFlag(argv, '--timeout');
+    if (timeoutRaw !== undefined && timeoutSec === undefined) {
+      console.error('[karo] --timeout must be an integer.');
+      process.exitCode = 1;
+      return;
+    }
+
+    let severities: NucleiSeverity[] | undefined;
+    const severityRaw = getFlag(argv, '--severity');
+    if (severityRaw !== undefined) {
+      const parts = severityRaw.split(',').map((part) => part.trim().toLowerCase()).filter(Boolean);
+      const invalid = parts.filter((part) => !(NUCLEI_SEVERITIES as readonly string[]).includes(part));
+      if (invalid.length > 0 || parts.length === 0) {
+        console.error(`[karo] Invalid severity value(s): ${invalid.join(', ') || '(empty)'}. Allowed: ${NUCLEI_SEVERITIES.join(', ')}.`);
+        process.exitCode = 1;
+        return;
+      }
+      severities = [...new Set(parts)] as NucleiSeverity[];
+    }
+
+    if (!argv.includes('--confirm')) {
+      console.error('[karo] Active scanning requires explicit confirmation.');
+      console.error(`  Scanner: ${scanner}`);
+      console.error(`  Targets: ${targets.join(', ')}`);
+      console.error('  Re-run with --confirm to approve this exact run.');
+      process.exitCode = 2;
+      return;
+    }
+
+    const gate = rt.getApprovalGate();
+    gate.setResponder(async (prompt) => {
+      // --confirm covers this scan run only; never auto-approve any other action class.
+      if (prompt.actionClass !== 'scan' || prompt.riskClass !== 'scan') {
+        console.error(`[approval] Denied non-scan action ${prompt.riskClass}/${prompt.actionClass}; --confirm only authorizes scans.`);
+        return { requestId: prompt.id, approved: false };
+      }
+      console.error(`[approval] ${prompt.riskClass}/${prompt.actionClass} on ${prompt.origin}`);
+      console.error(`  ${prompt.summary}`);
+      return { requestId: prompt.id, approved: true };
+    });
+    try {
+      const outcome = await rt.runScopedScanner({ scanner, targets, rateLimit, timeoutSec, severities });
+      console.log(outcome.output);
+      if (!outcome.ok) process.exitCode = outcome.blocked ? 2 : 1;
+    } finally {
+      gate.setResponder(undefined);
+    }
+    return;
+  }
+
+  if (cmd === 'evidence') {
+    const sub = argv[1];
+    if (sub === 'export') {
+      rt.getLedger().append({
+        actor: 'cli',
+        action: 'evidence.export',
+        target: rt.getScope().engagementName,
+        decision: 'info',
+        reason: 'Operator exported a signed evidence bundle.',
+      });
+      const outFlag = getFlag(argv, '--out');
+      const created = await createEvidenceBundle(repoRoot, {
+        findings: rt.getFindings(),
+        scope: rt.getScope(),
+        worktrees: rt.getWorktrees(),
+        ledgerPath: rt.getLedger().getPath(),
+        toolVersion: KARO_VERSION,
+        outDir: outFlag ? path.resolve(outFlag) : undefined,
+      });
+      console.log(JSON.stringify(created, null, 2));
+      if (!created.auditValid) {
+        console.error('[karo] WARNING: bundled audit chain did not verify; do not distribute this bundle.');
+        process.exitCode = 1;
+      }
+      return;
+    }
+    if (sub === 'verify' && argv[2]) {
+      const result = await verifyEvidenceBundle(path.resolve(argv[2]), {
+        expectedPublicKeyHex: getFlag(argv, '--expect-key'),
+      });
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.valid) process.exitCode = 1;
+      return;
+    }
+    printUsage();
+    process.exitCode = 1;
     return;
   }
 

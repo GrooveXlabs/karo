@@ -6,6 +6,11 @@ const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> =
   { pattern: /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, replacement: '$1[REDACTED_TOKEN]' },
   { pattern: /((?:authorization|cookie|set-cookie|x-api-key)\s*[:=]\s*)([^\r\n;]+)/gi, replacement: '$1[REDACTED]' },
   { pattern: /([#?&](?:token|key|secret|session|auth|code|sig|password|jwt|bearer|credential)=)[^&\s"'<>#]+/gi, replacement: '$1[REDACTED]' },
+  {
+    pattern:
+      /\b((?:token|secret|password|passwd|api[_-]?key|access[_-]?key|client[_-]?secret|session(?:[_-]?id)?|credential)\s*[=:]\s*)([^\s"'<>&;]{6,})/gi,
+    replacement: '$1[REDACTED]',
+  },
   { pattern: /(https?:\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi, replacement: '$1[REDACTED]$3' },
 ];
 

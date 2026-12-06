@@ -515,6 +515,8 @@ describe('Browser Policy, Approval Gate & Hop Guards (0.1.1)', () => {
       allowPrivateNetwork: true,
       browserCapability: 'read-only',
       screenshotEgress: 'deny',
+      scannerMode: 'off',
+      scannerBinaries: {},
       createdAt: new Date().toISOString(),
     });
     expect(metaScope.isTargetAllowed('http://169.254.169.254/latest/meta-data').allowed).toBe(false);

@@ -15,6 +15,8 @@ function makeScope(repoRoot: string, patch?: Partial<ScopeConfig>): ScopeConfig 
     allowPrivateNetwork: false,
     browserCapability: 'read-only',
     screenshotEgress: 'deny',
+    scannerMode: 'off',
+    scannerBinaries: {},
     createdAt: new Date().toISOString(),
     ...patch,
   };

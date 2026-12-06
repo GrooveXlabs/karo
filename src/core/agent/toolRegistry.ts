@@ -9,6 +9,8 @@ import {
   type BrowserCapability,
   type FindingItem,
   type HeaderAuditReport,
+  type ScannerBinaries,
+  type ScannerMode,
   type ScreenshotEgress,
 } from '@shared/schemas';
 import type { ToolDefinition } from '@core/ai/routerClient';
@@ -28,6 +30,21 @@ import {
 import type { WorktreeManager } from '@core/git/worktreeManager';
 import type { ApprovalGate } from '@core/policy/approvalGate';
 import { checkDirectoryContainment, type ScopeEngine } from '@core/scope/scopeEngine';
+import {
+  probeScannerVersion,
+  resolveScannerBinary,
+  runScannerProcess,
+} from '@core/scanners/scannerRunner';
+import {
+  SCANNER_LIMITS,
+  buildScannerArgs,
+  clampScanOptions,
+  normalizeScanTarget,
+  parseScannerJsonl,
+  sanitizeSeverities,
+  summarizeScanRecords,
+  type ScannerId,
+} from '@core/scanners/scannerPresets';
 import { redactSecrets, redactUrl, wrapUntrustedPayload } from '@core/security/sanitizer';
 
 const execFileAsync = promisify(execFile);
@@ -86,6 +103,12 @@ export interface BrowserDriver {
   captureScreenshot?: (opts: { maxWidth: number }) => Promise<ScreenshotCaptureResult>;
 }
 
+export interface ScannerExec {
+  resolveBinary: typeof resolveScannerBinary;
+  run: typeof runScannerProcess;
+  probeVersion: typeof probeScannerVersion;
+}
+
 export interface ToolExecutionContext {
   repoRoot: string;
   accessMode: AccessMode;
@@ -93,6 +116,14 @@ export interface ToolExecutionContext {
   browserCapability?: BrowserCapability;
   screenshotEgress?: ScreenshotEgress;
   cloudEgressOptedIn?: boolean;
+  scannerMode?: ScannerMode;
+  scannerBinaries?: ScannerBinaries;
+  nucleiTemplatesDir?: string;
+  toolVersion?: string;
+  /** Injection seam for scanner process execution; defaults to the real sandboxed runner. */
+  scannerExec?: ScannerExec;
+  /** Re-reads the live scope engine so a scope change during an approval prompt cannot be bypassed. */
+  getEngine?: () => ScopeEngine;
   engine: ScopeEngine;
   ledger: AuditLedger;
   worktrees: WorktreeManager;
@@ -332,8 +363,49 @@ export const KARO_INTERACTIVE_BROWSER_TOOLS: ToolDefinition[] = [
   },
 ];
 
-export function getActiveKaroTools(capability: BrowserCapability = 'read-only'): ToolDefinition[] {
-  return capability === 'interactive' ? [...KARO_TOOLS, ...KARO_INTERACTIVE_BROWSER_TOOLS] : KARO_TOOLS;
+export const KARO_SCANNER_TOOLS: ToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'run_scoped_scanner',
+      description:
+        'Run the operator-configured httpx or nuclei preset against authorized targets. No flags are accepted from the model: rate and timeout are clamped, targets are scope- and DNS-revalidated before launch, redirects and Interactsh are disabled, and off-scope results are withheld. Each run requires explicit operator approval.',
+      parameters: {
+        type: 'object',
+        required: ['scanner', 'targets'],
+        properties: {
+          scanner: { type: 'string', enum: ['httpx', 'nuclei'], description: 'Preset identifier.' },
+          targets: {
+            type: 'array',
+            items: { type: 'string' },
+            description: `1-${SCANNER_LIMITS.maxTargets} authorized hosts or absolute http(s) URLs.`,
+          },
+          rateLimit: {
+            type: 'number',
+            description: `Requests per second (1-${SCANNER_LIMITS.maxRateLimit}, clamped server-side).`,
+          },
+          timeoutSec: {
+            type: 'number',
+            description: `Per-request timeout in seconds (${SCANNER_LIMITS.minTimeoutSec}-${SCANNER_LIMITS.maxTimeoutSec}, clamped).`,
+          },
+          severities: {
+            type: 'array',
+            items: { type: 'string', enum: ['info', 'low', 'medium', 'high', 'critical'] },
+            description: 'nuclei only; defaults to all severities.',
+          },
+        },
+      },
+    },
+  },
+];
+
+export function getActiveKaroTools(
+  capability: BrowserCapability = 'read-only',
+  opts: { scannerMode?: ScannerMode } = {}
+): ToolDefinition[] {
+  const tools = capability === 'interactive' ? [...KARO_TOOLS, ...KARO_INTERACTIVE_BROWSER_TOOLS] : [...KARO_TOOLS];
+  if (opts.scannerMode === 'presets') tools.push(...KARO_SCANNER_TOOLS);
+  return tools;
 }
 
 const ListFilesArgs = z.object({
@@ -403,6 +475,28 @@ const RecordFindingArgs = z.object({
   diffSummary: z.string().max(500).optional(),
   testStatus: FindingItemSchema.shape.testStatus.optional(),
 });
+
+const ScanArgs = z
+  .object({
+    scanner: z.enum(['httpx', 'nuclei']),
+    targets: z
+      .array(z.string().min(1).max(SCANNER_LIMITS.maxTargetLength))
+      .min(1)
+      .max(SCANNER_LIMITS.maxTargets),
+    rateLimit: z.number().int().min(1).max(SCANNER_LIMITS.maxRateLimit).optional(),
+    timeoutSec: z
+      .number()
+      .int()
+      .min(SCANNER_LIMITS.minTimeoutSec)
+      .max(SCANNER_LIMITS.maxTimeoutSec)
+      .optional(),
+    severities: z
+      .array(z.enum(['info', 'low', 'medium', 'high', 'critical']))
+      .min(1)
+      .max(5)
+      .optional(),
+  })
+  .strict();
 
 function blockOutcome(ctx: ToolExecutionContext, action: string, target: string, reason: string): ToolExecutionOutcome {
   const safeTarget = redactUrl(target);
@@ -495,6 +589,8 @@ export async function executeScopedTool(
       return handleGetWorktreeDiff(ctx, parsedJson);
     case 'record_finding':
       return handleRecordFinding(ctx, parsedJson);
+    case 'run_scoped_scanner':
+      return handleRunScopedScanner(ctx, parsedJson);
     default:
       return blockOutcome(ctx, 'agent.tool', toolName, `Unknown tool '${toolName}' denied.`);
   }
@@ -1322,5 +1418,255 @@ function handleRecordFinding(ctx: ToolExecutionContext, raw: unknown): ToolExecu
     `Recorded ${saved.severity} finding`,
     JSON.stringify({ ok: true, finding: saved }),
     saved
+  );
+}
+
+async function handleRunScopedScanner(ctx: ToolExecutionContext, raw: unknown): Promise<ToolExecutionOutcome> {
+  if ((ctx.scannerMode ?? 'off') !== 'presets') {
+    return blockOutcome(
+      ctx,
+      'scan.run',
+      'policy',
+      "Scoped scanners are disabled. Set scannerMode to 'presets' and configure absolute httpx/nuclei binary paths."
+    );
+  }
+
+  const parsed = ScanArgs.safeParse(raw);
+  if (!parsed.success) {
+    return blockOutcome(
+      ctx,
+      'scan.run',
+      'invalid',
+      `Scanner arguments rejected: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`
+    );
+  }
+
+  const scanner: ScannerId = parsed.data.scanner;
+  if (scanner !== 'nuclei' && parsed.data.severities) {
+    return blockOutcome(ctx, 'scan.run', scanner, 'Severity filters are only valid for the nuclei preset.');
+  }
+
+  const engine = ctx.getEngine?.() ?? ctx.engine;
+  const normalized: string[] = [];
+  for (const rawTarget of parsed.data.targets) {
+    const norm = normalizeScanTarget(rawTarget);
+    if (!norm.ok) return blockOutcome(ctx, 'scan.run', rawTarget, norm.reason);
+    if (normalized.includes(norm.url)) continue;
+
+    const decision = engine.isTargetAllowed(norm.url);
+    if (!decision.allowed) {
+      return blockOutcome(ctx, 'scan.run', norm.url, `Scan target rejected by scope: ${decision.reason}`);
+    }
+    const hop = await validateNavigationHop(norm.url, engine, ctx.dnsLookup);
+    if (!hop.allowed) {
+      return blockOutcome(ctx, 'scan.run', norm.url, `Scan target failed DNS/SSRF validation: ${hop.reason}`);
+    }
+    normalized.push(norm.url);
+  }
+  if (normalized.length === 0) {
+    return blockOutcome(ctx, 'scan.run', 'targets', 'No unique in-scope targets remain after validation.');
+  }
+
+  const opts = clampScanOptions(parsed.data);
+  const severities = sanitizeSeverities(parsed.data.severities);
+  const origin = new URL(normalized[0]!).origin;
+
+  const exec = ctx.scannerExec ?? {
+    resolveBinary: resolveScannerBinary,
+    run: runScannerProcess,
+    probeVersion: probeScannerVersion,
+  };
+  const binary = exec.resolveBinary(scanner, ctx.scannerBinaries?.[scanner]);
+  if (!binary.ok) {
+    return blockOutcome(ctx, 'scan.run', scanner, binary.reason);
+  }
+
+  let templatesDir: string | undefined;
+  if (scanner === 'nuclei') {
+    templatesDir = ctx.nucleiTemplatesDir;
+    if (!templatesDir) {
+      return blockOutcome(
+        ctx,
+        'scan.run',
+        'nuclei',
+        'No local nuclei templates directory is configured; templates are never downloaded automatically.'
+      );
+    }
+    if (!path.isAbsolute(templatesDir)) {
+      return blockOutcome(ctx, 'scan.run', 'nuclei', 'The nuclei templates directory must be an absolute operator path.');
+    }
+    let templatesStat: fs.Stats;
+    try {
+      templatesStat = fs.statSync(templatesDir);
+    } catch {
+      return blockOutcome(ctx, 'scan.run', 'nuclei', `nuclei templates directory not found at '${templatesDir}'.`);
+    }
+    if (!templatesStat.isDirectory()) {
+      return blockOutcome(ctx, 'scan.run', 'nuclei', `nuclei templates path is not a directory: '${templatesDir}'.`);
+    }
+  }
+
+  if (!ctx.approvalGate) {
+    return blockOutcome(ctx, 'scan.run', origin, 'ApprovalGate required for active scanning; denied fail-closed.');
+  }
+  const preview =
+    normalized.slice(0, 5).join(', ') + (normalized.length > 5 ? ` (+${normalized.length - 5} more)` : '');
+  const approval = await ctx.approvalGate.requestApproval({
+    origin,
+    actionClass: 'scan',
+    riskClass: 'scan',
+    summary: `Run ${scanner} preset against ${normalized.length} authorized target(s): ${preview}`,
+  });
+  if (!approval.approved) {
+    return blockOutcome(ctx, 'scan.run', origin, approval.reason);
+  }
+
+  // The operator may revoke or narrow scope while the approval prompt is open, and DNS may
+  // have been rebound since the pre-approval check. Revalidate both immediately before spawn.
+  const liveEngine = ctx.getEngine?.() ?? ctx.engine;
+  for (const target of normalized) {
+    const recheck = liveEngine.isTargetAllowed(target);
+    if (!recheck.allowed) {
+      return blockOutcome(
+        ctx,
+        'scan.run',
+        target,
+        `Scope changed during approval; target is no longer authorized: ${recheck.reason}`
+      );
+    }
+    const rehop = await validateNavigationHop(target, liveEngine, ctx.dnsLookup);
+    if (!rehop.allowed) {
+      return blockOutcome(ctx, 'scan.run', target, `Target failed DNS/SSRF revalidation before launch: ${rehop.reason}`);
+    }
+  }
+
+  const runId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const runDir = path.join(ctx.repoRoot, '.karo', 'evidence', 'scans', runId);
+  fs.mkdirSync(runDir, { recursive: true });
+  const targetFile = path.join(runDir, 'targets.txt');
+  fs.writeFileSync(targetFile, `${normalized.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
+
+  let args: string[];
+  try {
+    args = buildScannerArgs(scanner, {
+      targetFile,
+      rateLimit: opts.rateLimit,
+      timeoutSec: opts.timeoutSec,
+      severities,
+      templatesDir,
+    });
+  } catch (err) {
+    return blockOutcome(ctx, 'scan.run', scanner, redactSecrets(String(err)));
+  }
+
+  const version = await exec.probeVersion(binary.binary.path);
+  const startedAt = new Date().toISOString();
+  ctx.ledger.append({
+    actor: 'agent',
+    action: 'scan.start',
+    target: origin,
+    decision: 'allow',
+    reason: `runId=${runId} ${scanner} ${version} binarySha256=${binary.binary.sha256.slice(0, 16)} targets=${normalized.length} rate=${opts.rateLimit}/s timeout=${opts.timeoutSec}s`,
+  });
+
+  const result = await exec.run({
+    binaryPath: binary.binary.path,
+    args,
+    cwd: runDir,
+    timeoutMs: SCANNER_LIMITS.defaultProcessTimeoutMs,
+    signal: ctx.signal,
+  });
+
+  const parsedOutput = parseScannerJsonl(result.stdout);
+  const summary = summarizeScanRecords(parsedOutput.records, liveEngine);
+  const relativeRunDir = path.relative(ctx.repoRoot, runDir).replace(/\\/g, '/');
+
+  const sanitizedArgv = args.map((arg) =>
+    arg === targetFile ? '<targets-file>' : templatesDir && arg === templatesDir ? '<templates-dir>' : arg
+  );
+  const commandMeta = {
+    scanner,
+    binaryName: path.basename(binary.binary.path),
+    binarySha256: binary.binary.sha256,
+    binaryBytes: binary.binary.bytes,
+    version,
+    rateLimit: opts.rateLimit,
+    timeoutSec: opts.timeoutSec,
+    severities: scanner === 'nuclei' ? severities : undefined,
+    targetCount: normalized.length,
+    argv: sanitizedArgv,
+    exitCode: result.exitCode,
+    spawnError: result.spawnError,
+    timedOut: result.timedOut,
+    aborted: result.aborted,
+    outputCapExceeded: result.outputCapExceeded,
+    durationMs: result.durationMs,
+    recordCount: summary.results.length,
+    parsedRecords: parsedOutput.records.length,
+    parseErrors: parsedOutput.parseErrors,
+    truncated: parsedOutput.truncated,
+    outOfScopeCount: summary.outOfScopeCount,
+    omittedCount: summary.omittedCount,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    toolVersion: ctx.toolVersion ?? 'unknown',
+  };
+  fs.writeFileSync(path.join(runDir, 'command.json'), JSON.stringify(commandMeta, null, 2), 'utf8');
+  fs.writeFileSync(path.join(runDir, 'results.jsonl'), parsedOutput.records.map((record) => record.raw).join('\n'), 'utf8');
+  fs.writeFileSync(path.join(runDir, 'results.json'), JSON.stringify(summary, null, 2), 'utf8');
+  fs.writeFileSync(path.join(runDir, 'stderr.log'), redactSecrets(result.stderr).slice(0, SCANNER_LIMITS.maxStderrBytes), 'utf8');
+
+  const failure = result.spawnError
+    ? `spawn error: ${result.spawnError}`
+    : result.timedOut
+      ? 'process timed out and was killed'
+      : result.aborted
+        ? 'process aborted by operator'
+        : result.outputCapExceeded
+          ? 'output cap exceeded and process was killed'
+          : result.exitCode !== 0 && summary.results.length === 0
+            ? `scanner exited with code ${result.exitCode}`
+            : undefined;
+
+  if (failure) {
+    const reason = `${scanner} run ${runId} failed: ${failure}`;
+    ctx.ledger.append({ actor: 'agent', action: 'scan.run', target: origin, decision: 'block', reason });
+    return {
+      ok: false,
+      blocked: false,
+      target: redactUrl(origin),
+      summary: redactUrl(reason),
+      output: JSON.stringify({
+        ok: false,
+        error: redactUrl(reason),
+        runId,
+        evidence: relativeRunDir,
+        timedOut: result.timedOut,
+        aborted: result.aborted,
+      }),
+    };
+  }
+
+  return allowOutcome(
+    ctx,
+    'scan.run',
+    origin,
+    `${scanner} run ${runId}: ${summary.results.length} in-scope result(s), ${summary.outOfScopeCount} withheld off-scope`,
+    JSON.stringify({
+      ok: true,
+      scanner,
+      version,
+      binarySha256Prefix: binary.binary.sha256.slice(0, 16),
+      runId,
+      evidence: relativeRunDir,
+      exitCode: result.exitCode,
+      durationMs: result.durationMs,
+      targets: normalized.length,
+      results: summary.results,
+      outOfScopeCount: summary.outOfScopeCount,
+      omittedCount: summary.omittedCount,
+      parseErrors: parsedOutput.parseErrors,
+      truncated: parsedOutput.truncated,
+    })
   );
 }

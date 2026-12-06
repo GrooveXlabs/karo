@@ -38,5 +38,6 @@ describe('headerAudit & sanitizer', () => {
     expect(wrapped).toContain('&lt;/untrusted_target_response');
     expect(wrapped).toContain('[REDACTED_KEY]');
     expect(redactSecrets('https://user:pass123@example.com/api')).toBe('https://user:[REDACTED]@example.com/api');
+    expect(redactSecrets('note: token=supersecret value')).toBe('note: token=[REDACTED] value');
   });
 });

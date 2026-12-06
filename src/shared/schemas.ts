@@ -9,10 +9,10 @@ export type BrowserCapability = z.infer<typeof BrowserCapabilitySchema>;
 export const ScreenshotEgressSchema = z.enum(['deny', 'local-vision', 'cloud-opt-in']);
 export type ScreenshotEgress = z.infer<typeof ScreenshotEgressSchema>;
 
-export const RiskClassSchema = z.enum(['read', 'submit', 'destructive', 'credential', 'egress']);
+export const RiskClassSchema = z.enum(['read', 'submit', 'destructive', 'credential', 'egress', 'scan']);
 export type RiskClass = z.infer<typeof RiskClassSchema>;
 
-export const BrowserActionClassSchema = z.enum(['navigate', 'click', 'type', 'submit', 'screenshot']);
+export const BrowserActionClassSchema = z.enum(['navigate', 'click', 'type', 'submit', 'screenshot', 'scan']);
 export type BrowserActionClass = z.infer<typeof BrowserActionClassSchema>;
 
 export const ApprovalPromptSchema = z.object({
@@ -49,6 +49,18 @@ export type ApprovalDecision = z.infer<typeof ApprovalDecisionSchema>;
 export const EffortLevelSchema = z.enum(['low', 'medium', 'high']);
 export type EffortLevel = z.infer<typeof EffortLevelSchema>;
 
+export const ScannerModeSchema = z.enum(['off', 'presets']);
+export type ScannerMode = z.infer<typeof ScannerModeSchema>;
+
+/** Absolute paths only: PATH resolution is rejected to avoid binary name collisions (e.g. Python httpx). */
+export const ScannerBinariesSchema = z
+  .object({
+    httpx: z.string().min(3).optional(),
+    nuclei: z.string().min(3).optional(),
+  })
+  .default({});
+export type ScannerBinaries = z.infer<typeof ScannerBinariesSchema>;
+
 export const ScopeConfigSchema = z.object({
   version: z.literal(1),
   engagementName: z.string().min(1).max(80).regex(/^[a-zA-Z0-9._-]+$/),
@@ -58,6 +70,9 @@ export const ScopeConfigSchema = z.object({
   allowPrivateNetwork: z.boolean().default(false),
   browserCapability: BrowserCapabilitySchema.default('read-only'),
   screenshotEgress: ScreenshotEgressSchema.default('deny'),
+  scannerMode: ScannerModeSchema.default('off'),
+  scannerBinaries: ScannerBinariesSchema,
+  nucleiTemplatesDir: z.string().min(3).optional(),
   createdAt: z.string(),
 });
 export type ScopeConfig = z.infer<typeof ScopeConfigSchema>;

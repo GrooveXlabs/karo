@@ -6,11 +6,18 @@ import { fileURLToPath } from 'node:url';
 import type { AgentRunRequest, BrowserBounds, BrowserPolicyState } from '@shared/ipc';
 import {
   ApprovalDecisionSchema,
+  BrowserCapabilitySchema,
+  ScannerBinariesSchema,
+  ScannerModeSchema,
+  ScreenshotEgressSchema,
   type AccessMode,
   type HeaderAuditReport,
   type JobItem,
   type WorkspaceFileEntry,
 } from '@shared/schemas';
+import { z } from 'zod';
+import { KARO_VERSION } from '@shared/version';
+import { createEvidenceBundle, verifyEvidenceBundle } from '@core/evidence/evidenceBundle';
 import type { BrowserDriver } from '@core/agent/toolRegistry';
 import { DOM_MASK_COLLECT_SCRIPT, hasClosedShadowRoot } from '@core/browser/domMasker';
 import { selectExecutionFrame } from '@core/browser/frameResolver';
@@ -768,10 +775,58 @@ function registerIpc(): void {
     return { workspaceRoot: nextRoot, scope: runtime.getScope() };
   });
 
-  handle('karo:save-scope', (_e, patch: Parameters<KaroRuntime['updateScope']>[0]) => {
+  const ScopePatchSchema = z
+    .object({
+      allowedTargets: z.array(z.string().min(1)).optional(),
+      deniedTargets: z.array(z.string().min(1)).optional(),
+      allowPrivateNetwork: z.boolean().optional(),
+      browserCapability: BrowserCapabilitySchema.optional(),
+      screenshotEgress: ScreenshotEgressSchema.optional(),
+      scannerMode: ScannerModeSchema.optional(),
+      scannerBinaries: ScannerBinariesSchema.optional(),
+      nucleiTemplatesDir: z.string().min(3).optional(),
+    })
+    .strict();
+
+  handle('karo:save-scope', (_e, rawPatch: unknown) => {
+    const patch = ScopePatchSchema.parse(rawPatch);
     const next = runtime.updateScope(patch);
     emitPolicyChanged();
     return next;
+  });
+
+  handle('karo:evidence-export', async () => {
+    try {
+      runtime.getLedger().append({
+        actor: 'desktop',
+        action: 'evidence.export',
+        target: runtime.getScope().engagementName,
+        decision: 'info',
+        reason: 'Operator exported a signed evidence bundle from Desktop.',
+      });
+      const created = await createEvidenceBundle(runtime.getRepoRoot(), {
+        findings: runtime.getFindings(),
+        scope: runtime.getScope(),
+        worktrees: runtime.getWorktrees(),
+        ledgerPath: runtime.getLedger().getPath(),
+        toolVersion: KARO_VERSION,
+      });
+      const verified = await verifyEvidenceBundle(created.dir);
+      return {
+        ok: true,
+        bundleId: created.bundleId,
+        dir: created.dir,
+        files: created.files,
+        auditValid: created.auditValid,
+        verified: verified.valid,
+        publicKey: created.publicKey,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: redactSecrets(err instanceof Error ? err.message : String(err)),
+      };
+    }
   });
 
   handle('karo:confirm-cloud-egress', (_e, acceptedWarning: boolean) => {

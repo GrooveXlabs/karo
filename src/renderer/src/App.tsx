@@ -14,7 +14,7 @@ import {
   Terminal as TerminalIcon,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { KARO_MODELS, type BrowserPolicyState } from '@shared/ipc';
+import { KARO_MODELS, type BrowserPolicyState, type EvidenceExportResult } from '@shared/ipc';
 import type {
   AccessMode,
   AgentStepTrace,
@@ -27,6 +27,7 @@ import type {
   HeaderAuditReport,
   JobItem,
   ScopeConfig,
+  ScannerMode,
   ScreenshotEgress,
   WorkspaceFileEntry,
 } from '@shared/schemas';
@@ -83,6 +84,11 @@ export default function App() {
   const [scopePrivateNet, setScopePrivateNet] = useState(false);
   const [scopeCapability, setScopeCapability] = useState<BrowserCapability>('read-only');
   const [scopeEgress, setScopeEgress] = useState<ScreenshotEgress>('deny');
+  const [scopeScannerMode, setScopeScannerMode] = useState<ScannerMode>('off');
+  const [scopeHttpxPath, setScopeHttpxPath] = useState('');
+  const [scopeNucleiPath, setScopeNucleiPath] = useState('');
+  const [scopeTemplatesDir, setScopeTemplatesDir] = useState('');
+  const [evidenceStatus, setEvidenceStatus] = useState<EvidenceExportResult | null>(null);
   const [browserPolicy, setBrowserPolicy] = useState<BrowserPolicyState | null>(null);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalPrompt[]>([]);
   const [showVaultModal, setShowVaultModal] = useState(false);
@@ -99,6 +105,10 @@ export default function App() {
     setScopePrivateNet(s.scope.allowPrivateNetwork);
     setScopeCapability(s.scope.browserCapability ?? 'read-only');
     setScopeEgress(s.scope.screenshotEgress ?? 'deny');
+    setScopeScannerMode(s.scope.scannerMode ?? 'off');
+    setScopeHttpxPath(s.scope.scannerBinaries?.httpx ?? '');
+    setScopeNucleiPath(s.scope.scannerBinaries?.nuclei ?? '');
+    setScopeTemplatesDir(s.scope.nucleiTemplatesDir ?? '');
     setBrowserPolicy(s.browserPolicy);
     setHasVaultKey(s.hasVaultKey);
     setLedgerStatus({ valid: s.ledgerValid, count: s.ledgerCount });
@@ -284,14 +294,26 @@ export default function App() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+    const scannerBinaries: { httpx?: string; nuclei?: string } = {};
+    if (scopeHttpxPath.trim().length >= 3) scannerBinaries.httpx = scopeHttpxPath.trim();
+    if (scopeNucleiPath.trim().length >= 3) scannerBinaries.nuclei = scopeNucleiPath.trim();
     await window.karoApi.saveScope({
       allowedTargets: parseList(scopeAllowedInput),
       deniedTargets: parseList(scopeDeniedInput),
       allowPrivateNetwork: scopePrivateNet,
       browserCapability: scopeCapability,
       screenshotEgress: scopeEgress,
+      scannerMode: scopeScannerMode,
+      scannerBinaries,
+      nucleiTemplatesDir: scopeTemplatesDir.trim().length >= 3 ? scopeTemplatesDir.trim() : undefined,
     });
     setShowScopeModal(false);
+    await refreshState();
+  }
+
+  async function handleExportEvidence() {
+    const res = await window.karoApi.exportEvidenceBundle();
+    setEvidenceStatus(res);
     await refreshState();
   }
 
@@ -688,6 +710,31 @@ export default function App() {
 
           {/* Findings Tab */}
           <div className={`flex flex-1 flex-col overflow-y-auto p-3 ${activeTab === 'findings' ? 'flex' : 'hidden'}`}>
+            <div className="mb-3 flex items-center justify-between gap-2 border-b border-white/[0.08] pb-2 font-mono">
+              <span className="text-[11px] text-zinc-400">
+                {findings.length} finding(s) · Ed25519 Signed Evidence Bundle
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleExportEvidence()}
+                className="rounded border border-white/[0.12] bg-[#141418] px-2.5 py-1 text-[11px] text-zinc-200 hover:border-white/25"
+              >
+                Export Evidence Bundle
+              </button>
+            </div>
+            {evidenceStatus && (
+              <div
+                className={`mb-3 rounded border p-2 font-mono text-[10px] ${
+                  evidenceStatus.ok && evidenceStatus.verified
+                    ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-300'
+                    : 'border-red-500/30 bg-red-950/20 text-red-300'
+                }`}
+              >
+                {evidenceStatus.ok
+                  ? `${evidenceStatus.bundleId} · ${evidenceStatus.verified ? 'VERIFIED' : 'VERIFY FAILED'} · ${evidenceStatus.files} files · ${evidenceStatus.dir}`
+                  : `Export error: ${evidenceStatus.error ?? 'Unknown'}`}
+              </div>
+            )}
             {findings.length === 0 ? (
               <div className="font-mono text-[11px] text-zinc-500">
                 No verified findings recorded yet. Ask the agent to audit your repo or authorized targets.
@@ -806,6 +853,7 @@ export default function App() {
           <span>Mode: {accessMode}</span>
           <span>Browser: {browserPolicy?.browserCapability ?? scope?.browserCapability ?? 'read-only'}</span>
           <span>Egress: {browserPolicy?.screenshotEgress ?? scope?.screenshotEgress ?? 'deny'}</span>
+          <span>Scanners: {scope?.scannerMode ?? 'off'}</span>
         </div>
         <span>Zero-Markup Engine · AIRouter / Ollama</span>
       </footer>
@@ -866,6 +914,43 @@ export default function App() {
                   <option value="cloud-opt-in">cloud-opt-in (session)</option>
                 </select>
               </div>
+            </div>
+
+            <div className="mb-3 space-y-2 border-t border-white/[0.08] pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <label className="font-mono text-[11px] text-zinc-400">Scanner Presets</label>
+                <select
+                  aria-label="Scanner Mode"
+                  value={scopeScannerMode}
+                  onChange={(e) => setScopeScannerMode(e.target.value as ScannerMode)}
+                  className="rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[11px] text-white"
+                >
+                  <option value="off">off (default)</option>
+                  <option value="presets">presets (httpx, nuclei)</option>
+                </select>
+              </div>
+              {scopeScannerMode === 'presets' && (
+                <div className="space-y-1.5">
+                  <input
+                    value={scopeHttpxPath}
+                    onChange={(e) => setScopeHttpxPath(e.target.value)}
+                    placeholder="Absolute httpx binary path (e.g. D:\tools\httpx.exe)"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
+                  <input
+                    value={scopeNucleiPath}
+                    onChange={(e) => setScopeNucleiPath(e.target.value)}
+                    placeholder="Absolute nuclei binary path (e.g. D:\tools\nuclei.exe)"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
+                  <input
+                    value={scopeTemplatesDir}
+                    onChange={(e) => setScopeTemplatesDir(e.target.value)}
+                    placeholder="Absolute local nuclei templates directory"
+                    className="w-full rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[10px] text-white"
+                  />
+                </div>
+              )}
             </div>
 
             {scopeEgress === 'cloud-opt-in' && (

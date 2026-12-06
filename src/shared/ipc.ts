@@ -9,6 +9,8 @@ import type {
   HeaderAuditReport,
   JobItem,
   ScopeConfig,
+  ScannerBinaries,
+  ScannerMode,
   ScreenshotEgress,
   WorkspaceFileEntry,
 } from './schemas';
@@ -56,6 +58,17 @@ export interface BrowserPolicyState {
   activeGrants: Array<{ id: string; origin: string; actionClass: string; riskClass: string; remainingUses: number; expiresAt: string }>;
 }
 
+export interface EvidenceExportResult {
+  ok: boolean;
+  bundleId?: string;
+  dir?: string;
+  files?: number;
+  auditValid?: boolean;
+  verified?: boolean;
+  publicKey?: string;
+  error?: string;
+}
+
 export interface KaroDesktopApi {
   getState: () => Promise<{
     workspaceRoot: string;
@@ -70,8 +83,18 @@ export interface KaroDesktopApi {
   }>;
   selectWorkspace: () => Promise<{ workspaceRoot: string; scope: ScopeConfig } | null>;
   saveScope: (
-    scope: Partial<Pick<ScopeConfig, 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork' | 'browserCapability' | 'screenshotEgress'>>
+    scope: Partial<{
+      allowedTargets: string[];
+      deniedTargets: string[];
+      allowPrivateNetwork: boolean;
+      browserCapability: BrowserCapability;
+      screenshotEgress: ScreenshotEgress;
+      scannerMode: ScannerMode;
+      scannerBinaries: ScannerBinaries;
+      nucleiTemplatesDir?: string;
+    }>
   ) => Promise<ScopeConfig>;
+  exportEvidenceBundle: () => Promise<EvidenceExportResult>;
   confirmCloudEgress: (acceptedWarning: boolean) => Promise<{ cloudEgressOptedIn: boolean }>;
   revokeApprovalGrants: () => Promise<{ revoked: number }>;
   respondApproval: (decision: ApprovalDecision) => Promise<{ recorded: boolean }>;

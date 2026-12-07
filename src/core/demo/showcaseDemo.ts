@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { ScopeConfig } from '@shared/schemas';
 import { isMlDsa65Supported } from '@core/evidence/pqcSigning';
 import { SCANNER_IDS, type ScannerId } from '@core/scanners/scannerPresets';
@@ -54,10 +55,7 @@ function checkMlKem768(): boolean {
 
 function checkSqliteNative(): boolean {
   try {
-    // Dynamic check preserves compatibility across ESM/Electron runtimes.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const sqlite = require('node:sqlite') as { DatabaseSync?: unknown };
-    return typeof sqlite.DatabaseSync === 'function';
+    return typeof DatabaseSync === 'function';
   } catch {
     return false;
   }

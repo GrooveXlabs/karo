@@ -173,11 +173,13 @@ export function parseOcrReportCandidates(
         }
       }
 
+      const lineSev = inferSeverityFromLine(line);
+      const effectiveSev = lineSev !== 'INFO' ? lineSev : inferSeverityFromLine(nextLine);
       const rawTitle = line.replace(/^#{1,4}\s*|^[-*]\s*/, '').slice(0, 140);
       candidates.push(
         OcrCandidateSchema.parse({
           title: rawTitle.length >= 3 ? rawTitle : `OCR finding on ${redactUrl(target)}`,
-          severity: inferSeverityFromLine(`${line} ${nextLine}`),
+          severity: effectiveSev,
           target: redactUrl(target),
           description: redactSecrets(`${line}\n${nextLine}`.trim()).slice(0, 600),
           cwe: cveMatch?.[1],

@@ -40,6 +40,9 @@ import {
   promoteVerifiedPlaybook,
 } from '@core/playbooks/playbookStore';
 import { executeFindingVerification, type VerifyFindingOutcome } from '@core/verify/verifyRunner';
+import { ingestDocumentWithOcr, type OcrIngestResult, type OcrProviderMode } from '@core/ocr/documentOcr';
+import { auditRepoPqc, auditTlsPqc, type PqcAuditSummary } from '@core/scanners/pqcAuditor';
+import { runDoctorCheck, type DoctorCheckResult } from '@core/demo/showcaseDemo';
 import type { EgressProxySummary, PlaybookStats, StorageStatus } from '@shared/ipc';
 
 export { getFindingsPath };
@@ -232,9 +235,86 @@ export class KaroRuntime {
 
   addFinding(finding: FindingItem): FindingItem {
     const validated = FindingItemSchema.parse(finding);
-    this.findings.unshift(validated);
+    const existingIdx = this.findings.findIndex((f) => f.id === validated.id);
+    if (existingIdx >= 0) {
+      this.findings[existingIdx] = validated;
+    } else {
+      this.findings.unshift(validated);
+    }
     saveFindingsSqlite(this.repoRoot, this.findings);
     return validated;
+  }
+
+  /** Runs PQC crypto-agility checks on repository sources/certs plus optional scoped HTTPS TLS probe. */
+  async runPqcAudit(
+    targetUrl?: string,
+    opts?: { dnsLookup?: DnsLookupFn }
+  ): Promise<PqcAuditSummary> {
+    const repoRes = auditRepoPqc(this.repoRoot, this.engine);
+    const allFindings = [...repoRes.findings];
+    let tlsProtocol: string | undefined;
+    let tlsCipher: string | undefined;
+
+    if (targetUrl) {
+      const tlsRes = await auditTlsPqc(targetUrl, this.engine, this.ledger, opts?.dnsLookup);
+      tlsProtocol = tlsRes.protocol;
+      tlsCipher = tlsRes.cipher;
+      allFindings.push(...tlsRes.findings);
+    }
+
+    for (const f of allFindings) {
+      this.addFinding(f);
+    }
+
+    this.ledger.append({
+      actor: 'operator',
+      action: 'pqc.audit',
+      target: targetUrl ? redactUrl(targetUrl) : this.scope.engagementName,
+      decision: 'info',
+      reason: `Scanned ${repoRes.filesScanned} file(s); recorded ${allFindings.length} PQC finding(s).`,
+    });
+
+    return {
+      repoFilesScanned: repoRes.filesScanned,
+      tlsCheckedUrl: targetUrl ? redactUrl(targetUrl) : undefined,
+      tlsProtocol,
+      tlsCipher,
+      findings: allFindings,
+    };
+  }
+
+  /** Parses security/VAPT documents or images via local/Unlimited-OCR/Ollama/cloud-opt-in with scope filtering. */
+  async ingestOcrDocument(opts: {
+    filePath: string;
+    provider: OcrProviderMode;
+    cloudOptIn?: boolean;
+    localEndpointUrl?: string;
+    modelSlug?: string;
+    apiKey?: string;
+    fetchFn?: typeof fetch;
+  }): Promise<OcrIngestResult> {
+    const res = await ingestDocumentWithOcr({
+      filePath: opts.filePath,
+      provider: opts.provider,
+      repoRoot: this.repoRoot,
+      engine: this.engine,
+      ledger: this.ledger,
+      cloudOptIn: opts.cloudOptIn ?? this.cloudEgressOptedIn,
+      localEndpointUrl: opts.localEndpointUrl,
+      modelSlug: opts.modelSlug,
+      apiKey: opts.apiKey,
+      fetchFn: opts.fetchFn,
+    });
+    if (res.ok) {
+      for (const f of res.acceptedFindings) {
+        this.addFinding(f);
+      }
+    }
+    return res;
+  }
+
+  async runDoctor(): Promise<DoctorCheckResult> {
+    return runDoctorCheck(this.scope);
   }
 
   /** Deterministically executes baseline or post-patch replay verification for a finding. */

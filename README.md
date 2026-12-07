@@ -26,9 +26,16 @@ npm run cli -- scan osv package-lock.json --confirm
 npm run cli -- verify f-1 --mode baseline --confirm --json
 npm run cli -- verify f-1 --mode replay --worktree fix-idor-01 --access-mode workspace --confirm --json
 
-# Export and independently verify a signed evidence bundle
+# PQC crypto-agility audit, Whole-Doc OCR ingestion & Showcase Diagnostics (0.1.5)
+npm run cli -- doctor
+npm run cli -- demo --out ./karo-demo
+npm run cli -- audit pqc https://staging.example.com
+npm run cli -- ocr ingest ./reports/legacy-vapt.pdf --provider local-text
+npm run cli -- ocr ingest ./reports/page.png --provider unlimited-ocr --endpoint http://127.0.0.1:10000
+
+# Export and independently verify a hybrid Ed25519 + NIST ML-DSA-65 signed evidence bundle
 npm run cli -- evidence export
-npm run cli -- evidence verify .karo\evidence\<bundle-id>
+npm run cli -- evidence verify .karo\evidence\<bundle-id> --require-pqc --expect-pqc-key <sha256Hex>
 
 # Launch Desktop UI in dev mode
 npm run dev
@@ -58,6 +65,14 @@ Karo ships seven fixed presets — `httpx`, `nuclei`, `ffuf`, `nmap`, `semgrep`,
 
 - Findings and verification history are stored transactionally in `.karo/karo.sqlite` via built-in `node:sqlite` (`WAL` mode + `busy_timeout = 5000`), auto-importing legacy `.karo/findings.json` on first open and mirroring `.karo/findings.json` for `'karo-evidence/1'` bundle parity.
 - **Fail-closed self-improvement loop (`.karo/playbooks/`):** Deterministic `replay` passes reaching `'verified'` promote secret-redacted fix lessons into `.karo/playbooks/verified/<id>.md`; failed replays/regressions append to `.karo/playbooks/regressions.jsonl`. Agents can query read-only `search_playbooks` (output wrapped in `<untrusted_target_response>`) but cannot self-promote unverified fixes.
+
+## Hybrid PQC Evidence, Compliance & Whole-Doc OCR (0.1.5)
+
+- **Hardened ScopeEngine & Property Verification (`src/core/scope/scopeEngine.ts`):** Enforces bracketed/bare IPv6 normalization, `user:pw@` userinfo separation, label (`<= 63`) / FQDN (`<= 253`) bounds, multi-dot & double-percent-decode rejection (`/%252e%252e/`), backslash authority rejection, closed `ScopeReasonCode` enums, `ScopedTarget` branded types, and `500`-iteration `fast-check` fuzz invariants.
+- **Hybrid Post-Quantum Evidence (`karo-evidence/2`):** Signs every exported manifest with both **Ed25519** (`manifest.sig`) and **NIST FIPS 204 ML-DSA-65** (`manifest.pqc.sig`, verified natively via Node `>=24` / Electron `>=45` `node:crypto`) over domain-separated canonical bytes (`KARO-EVIDENCE-V2\n`), refusing downgrade stripping of `manifest.pqc.sig` while retaining verification for historical `karo-evidence/1` bundles unless `--require-pqc` is specified.
+- **Auditor & Regulatory Evidence Deliverables:** Exports per-finding standalone reproduction scripts (`repro/<id>.sh`, `repro/<id>.ps1`), root-cause deduplicated finding clusters, an honest `coverage.json` Coverage Gap Map, and **DPDP Act 2023 / CERT-In / PCI DSS 4.0 / SOC 2 / CNSA 2.0** mappings inside `report.md` and script-free `report.html`.
+- **Deterministic PQC Auditor (`karo audit pqc`):** Audits repo X.509/PEM certificates, legacy TLS versions, classical JWT signing (`RS256`/`ES256`/`alg:none`), and weak SHA-1/MD5 digests, plus SSRF-safe DNS-pinned HTTPS TLS inspection.
+- **Whole-Document OCR Ingestion (`karo ocr ingest`):** Supports offline `local-text` (literal PDF streams + Markdown/text), loopback [baidu/Unlimited-OCR](https://github.com/baidu/Unlimited-OCR) (`Unlimited-OCR-2`, MIT License), local Ollama `glm-ocr`, and fail-closed `--cloud-opt-in` AIRouter vision models—wrapping OCR text inside `<untrusted_target_response>` and filtering out-of-scope targets via `ScopeEngine` before recording draft findings.
 
 ## Verifiable Evidence Bundles
 

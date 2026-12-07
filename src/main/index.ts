@@ -848,15 +848,92 @@ function registerIpc(): void {
       return {
         ok: true,
         bundleId: created.bundleId,
+        format: created.format,
         dir: created.dir,
         files: created.files,
         auditValid: created.auditValid,
         verified: verified.valid,
+        pqcVerified: verified.pqcSignatureValid,
         publicKey: created.publicKey,
+        pqcPublicKey: created.pqcPublicKey,
       };
     } catch (err) {
       return {
         ok: false,
+        error: redactSecrets(err instanceof Error ? err.message : String(err)),
+      };
+    }
+  });
+
+  handle('karo:pqc-audit', async (_e, rawTargetUrl?: unknown) => {
+    try {
+      const targetUrl = z.string().max(1_000).optional().parse(rawTargetUrl);
+      const summary = await runtime.runPqcAudit(targetUrl?.trim() || undefined);
+      mainWindow?.webContents.send('karo:findings-changed', runtime.getFindings());
+      return {
+        ok: true,
+        repoFilesScanned: summary.repoFilesScanned,
+        findingsCount: summary.findings.length,
+        tlsProtocol: summary.tlsProtocol,
+        tlsCipher: summary.tlsCipher,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        repoFilesScanned: 0,
+        findingsCount: 0,
+        error: redactSecrets(err instanceof Error ? err.message : String(err)),
+      };
+    }
+  });
+
+  const OcrIngestReqSchema = z
+    .object({
+      provider: z.enum(['local-text', 'unlimited-ocr', 'ollama-glm-ocr', 'cloud-vlm']),
+      localEndpointUrl: z.string().url().optional(),
+      modelSlug: z.string().min(1).max(120).optional(),
+    })
+    .strict();
+
+  handle('karo:ocr-ingest', async (_e, rawReq: unknown) => {
+    try {
+      const req = OcrIngestReqSchema.parse(rawReq);
+      if (!mainWindow) {
+        return { ok: false, provider: req.provider, acceptedCount: 0, blockedCount: 0, error: 'Main window unavailable.' };
+      }
+      const picked = await dialog.showOpenDialog(mainWindow, {
+        properties: ['openFile'],
+        title: 'Select VAPT Report, Spec PDF, or Screenshot for OCR Ingest',
+        filters: [{ name: 'Documents & Images', extensions: ['pdf', 'md', 'txt', 'json', 'png', 'jpg', 'jpeg'] }],
+      });
+      if (picked.canceled || !picked.filePaths[0]) {
+        return { ok: false, provider: req.provider, acceptedCount: 0, blockedCount: 0, error: 'Canceled.' };
+      }
+      const res = await runtime.ingestOcrDocument({
+        filePath: picked.filePaths[0],
+        provider: req.provider,
+        localEndpointUrl: req.localEndpointUrl,
+        modelSlug: req.modelSlug,
+        cloudOptIn: runtime.isCloudEgressOptedIn(),
+        apiKey: vault.getKey() ?? undefined,
+      });
+      if (res.ok) {
+        mainWindow.webContents.send('karo:findings-changed', runtime.getFindings());
+      }
+      return {
+        ok: res.ok,
+        provider: res.provider,
+        filePath: res.filePath,
+        acceptedCount: res.acceptedFindings.length,
+        blockedCount: res.blockedTargets.length,
+        error: res.error,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        provider: 'local-text',
+        acceptedCount: 0,
+        blockedCount: 0,
         error: redactSecrets(err instanceof Error ? err.message : String(err)),
       };
     }

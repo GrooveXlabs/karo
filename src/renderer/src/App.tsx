@@ -109,6 +109,8 @@ export default function App() {
   const [playbookStats, setPlaybookStats] = useState<PlaybookStats | null>(null);
   const [lastProxyStats, setLastProxyStats] = useState<EgressProxySummary | null>(null);
   const [evidenceStatus, setEvidenceStatus] = useState<EvidenceExportResult | null>(null);
+  const [ocrProvider, setOcrProvider] = useState<'local-text' | 'unlimited-ocr' | 'ollama-glm-ocr' | 'cloud-vlm'>('local-text');
+  const [toolBanner, setToolBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [browserPolicy, setBrowserPolicy] = useState<BrowserPolicyState | null>(null);
   const [approvalQueue, setApprovalQueue] = useState<ApprovalPrompt[]>([]);
   const [showVaultModal, setShowVaultModal] = useState(false);
@@ -385,6 +387,31 @@ export default function App() {
   async function handleExportEvidence() {
     const res = await window.karoApi.exportEvidenceBundle();
     setEvidenceStatus(res);
+    await refreshState();
+  }
+
+  async function handleRunPqcAudit() {
+    setToolBanner(null);
+    const res = await window.karoApi.runPqcAudit();
+    setToolBanner({
+      ok: res.ok,
+      text: res.ok
+        ? `PQC audit scanned ${res.repoFilesScanned} files -> ${res.findingsCount} PQC finding(s) recorded in WAL.`
+        : `PQC audit error: ${res.error ?? 'Unknown'}`,
+    });
+    await refreshState();
+  }
+
+  async function handleIngestOcr() {
+    setToolBanner(null);
+    const res = await window.karoApi.ingestOcrDocument({ provider: ocrProvider });
+    if (res.error === 'Canceled.') return;
+    setToolBanner({
+      ok: res.ok,
+      text: res.ok
+        ? `OCR (${res.provider}) imported ${res.acceptedCount} finding(s), blocked ${res.blockedCount} out-of-scope target(s).`
+        : `OCR ingest error: ${res.error ?? 'Failed'}`,
+    });
     await refreshState();
   }
 
@@ -781,18 +808,56 @@ export default function App() {
 
           {/* Findings Tab */}
           <div className={`flex flex-1 flex-col overflow-y-auto p-3 ${activeTab === 'findings' ? 'flex' : 'hidden'}`}>
-            <div className="mb-3 flex items-center justify-between gap-2 border-b border-white/[0.08] pb-2 font-mono">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-2 font-mono">
               <span className="text-[11px] text-zinc-400">
-                {findings.length} finding(s) · Ed25519 Signed Evidence Bundle
+                {findings.length} finding(s) · Hybrid Ed25519 + ML-DSA-65 Evidence
               </span>
-              <button
-                type="button"
-                onClick={() => void handleExportEvidence()}
-                className="rounded border border-white/[0.12] bg-[#141418] px-2.5 py-1 text-[11px] text-zinc-200 hover:border-white/25"
-              >
-                Export Evidence Bundle
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  aria-label="OCR Provider"
+                  value={ocrProvider}
+                  onChange={(e) => setOcrProvider(e.target.value as typeof ocrProvider)}
+                  className="rounded border border-white/[0.12] bg-[#08080A] px-2 py-1 text-[10px] text-zinc-200"
+                >
+                  <option value="local-text">OCR: Local PDF/Text</option>
+                  <option value="unlimited-ocr">OCR: Baidu Unlimited-OCR (127.0.0.1)</option>
+                  <option value="ollama-glm-ocr">OCR: Ollama GLM-OCR (127.0.0.1)</option>
+                  <option value="cloud-vlm">OCR: AIRouter VLM (Opt-In)</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void handleIngestOcr()}
+                  className="rounded border border-white/[0.12] bg-[#141418] px-2 py-1 text-[10px] text-zinc-200 hover:border-white/25"
+                >
+                  Import Audit Doc
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRunPqcAudit()}
+                  className="rounded border border-white/[0.12] bg-[#141418] px-2 py-1 text-[10px] text-zinc-200 hover:border-white/25"
+                >
+                  Audit PQC
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportEvidence()}
+                  className="rounded border border-white/[0.12] bg-[#141418] px-2.5 py-1 text-[11px] text-zinc-200 hover:border-white/25"
+                >
+                  Export Evidence Bundle
+                </button>
+              </div>
             </div>
+            {toolBanner && (
+              <div
+                className={`mb-3 rounded border p-2 font-mono text-[10px] ${
+                  toolBanner.ok
+                    ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-300'
+                    : 'border-amber-500/30 bg-amber-950/20 text-amber-300'
+                }`}
+              >
+                {toolBanner.text}
+              </div>
+            )}
             {evidenceStatus && (
               <div
                 className={`mb-3 rounded border p-2 font-mono text-[10px] ${
@@ -802,7 +867,7 @@ export default function App() {
                 }`}
               >
                 {evidenceStatus.ok
-                  ? `${evidenceStatus.bundleId} · ${evidenceStatus.verified ? 'VERIFIED' : 'VERIFY FAILED'} · ${evidenceStatus.files} files · ${evidenceStatus.dir}`
+                  ? `${evidenceStatus.bundleId} (${evidenceStatus.format ?? 'v1'}) · ${evidenceStatus.verified ? 'VERIFIED' : 'VERIFY FAILED'}${evidenceStatus.pqcVerified ? ' · ML-DSA-65 OK' : ''} · ${evidenceStatus.files} files · ${evidenceStatus.dir}`
                   : `Export error: ${evidenceStatus.error ?? 'Unknown'}`}
               </div>
             )}

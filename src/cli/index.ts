@@ -3,6 +3,8 @@ import { KARO_MODELS } from '@shared/ipc';
 import type { AccessMode, EffortLevel } from '@shared/schemas';
 import { KaroRuntime, loadOrCreateScope } from '@core/karoRuntime';
 import { createEvidenceBundle, verifyEvidenceBundle } from '@core/evidence/evidenceBundle';
+import type { OcrProviderMode } from '@core/ocr/documentOcr';
+import { runDoctorCheck, scaffoldShowcaseWorkspace } from '@core/demo/showcaseDemo';
 import { NUCLEI_SEVERITIES, isScannerId, type NucleiSeverity } from '@core/scanners/scannerPresets';
 import { probeScannerVersion, resolveScannerBinary } from '@core/scanners/scannerRunner';
 import { KARO_VERSION } from '@shared/version';
@@ -43,6 +45,11 @@ Usage:
              [--timeout <5-60>] [--severity info,low,medium,high,critical] [--wordlist <name>] [--ports <ports>] --confirm [--repo <dir>]
   karo verify <finding-id> [--mode baseline|replay] [--worktree <slug>] [--access-mode read-only|workspace|full]
               [--confirm] [--json] [--repo <dir>]  (exits: 0=verified, 1=error/failed check, 2=blocked/regression)
+  karo audit pqc [httpsUrl] [--repo <dir>]
+  karo ocr ingest <file> [--provider local-text|unlimited-ocr|ollama-glm-ocr|cloud-vlm] [--endpoint <httpUrl>]
+                  [--model <slug>] [--cloud-opt-in] [--repo <dir>]
+  karo doctor [--repo <dir>]
+  karo demo [--out <dir>]
   karo headers <url> [--repo <dir>]
   karo ledger verify [--repo <dir>]
   karo findings [--repo <dir>]
@@ -50,7 +57,7 @@ Usage:
   karo worktree diff <slug> [--repo <dir>]
   karo worktree discard <slug> [--repo <dir>]
   karo evidence export [--out <dir>] [--repo <dir>]
-  karo evidence verify <bundleDir> [--expect-key <hexPubKey>]
+  karo evidence verify <bundleDir> [--expect-key <hexPubKey>] [--expect-pqc-key <hexSha256>] [--require-pqc]
   karo run "<prompt>" [--mode read-only|workspace|full] [--model <slug>] [--effort low|medium|high] [--repo <dir>]
 `);
 }
@@ -322,6 +329,8 @@ async function main(): Promise<void> {
     if (sub === 'verify' && argv[2]) {
       const result = await verifyEvidenceBundle(path.resolve(argv[2]), {
         expectedPublicKeyHex: getFlag(argv, '--expect-key'),
+        expectedPqcKeyHex: getFlag(argv, '--expect-pqc-key'),
+        requirePqc: argv.includes('--require-pqc'),
       });
       console.log(JSON.stringify(result, null, 2));
       if (!result.valid) process.exitCode = 1;
@@ -329,6 +338,51 @@ async function main(): Promise<void> {
     }
     printUsage();
     process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    const diag = await runDoctorCheck(rt.getScope());
+    console.log(JSON.stringify(diag, null, 2));
+    return;
+  }
+
+  if (cmd === 'demo') {
+    const outDir = getFlag(argv, '--out') ?? path.join(repoRoot, 'karo-showcase-demo');
+    const demo = scaffoldShowcaseWorkspace(outDir);
+    loadOrCreateScope(demo.demoDir, {
+      engagementName: 'karo-demo',
+      allowedTargets: ['127.0.0.1'],
+      allowPrivateNetwork: true,
+    });
+    console.log(JSON.stringify(demo, null, 2));
+    return;
+  }
+
+  if (cmd === 'audit' && argv[1] === 'pqc') {
+    const targetUrl = argv[2] && !argv[2].startsWith('--') ? argv[2] : undefined;
+    const summary = await rt.runPqcAudit(targetUrl);
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
+
+  if (cmd === 'ocr' && argv[1] === 'ingest' && argv[2]) {
+    const rawProvider = getFlag(argv, '--provider') ?? 'local-text';
+    const allowedProviders: OcrProviderMode[] = ['local-text', 'unlimited-ocr', 'ollama-glm-ocr', 'cloud-vlm'];
+    if (!allowedProviders.includes(rawProvider as OcrProviderMode)) {
+      console.error(`[karo] Invalid OCR provider '${rawProvider}'. Allowed: ${allowedProviders.join(', ')}`);
+      process.exitCode = 1;
+      return;
+    }
+    const result = await rt.ingestOcrDocument({
+      filePath: argv[2],
+      provider: rawProvider as OcrProviderMode,
+      localEndpointUrl: getFlag(argv, '--endpoint'),
+      modelSlug: getFlag(argv, '--model'),
+      cloudOptIn: argv.includes('--cloud-opt-in'),
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (!result.ok) process.exitCode = result.error?.includes('blocked fail-closed') ? 2 : 1;
     return;
   }
 

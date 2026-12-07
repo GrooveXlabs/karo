@@ -21,7 +21,22 @@ import { AuditLedger } from '@core/audit/auditLedger';
 import type { WorktreeManager } from '@core/git/worktreeManager';
 import { redactSecrets, redactUrl } from '@core/security/sanitizer';
 
-const FORMAT = 'karo-evidence/1';
+import {
+  buildCoverageGapReport,
+  buildFindingReproScripts,
+  type CoverageGapReport,
+} from '@core/evidence/reproCompliance';
+import {
+  deriveSpkiFields,
+  isMlDsa65Supported,
+  loadOrCreatePqcSigningKey,
+  signManifestPqc,
+  verifyManifestPqc,
+  type PqcSigningKeyBundle,
+} from '@core/evidence/pqcSigning';
+
+const FORMAT_V1 = 'karo-evidence/1' as const;
+const FORMAT_V2 = 'karo-evidence/2' as const;
 const MAX_PATCH_BYTES = 2 * 1024 * 1024;
 const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
 const SAFE_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,47}$/;
@@ -76,7 +91,7 @@ export interface EvidenceFileEntry {
 }
 
 export interface EvidenceManifest {
-  format: typeof FORMAT;
+  format: typeof FORMAT_V1 | typeof FORMAT_V2;
   bundleId: string;
   createdAt: string;
   toolVersion: string;
@@ -93,7 +108,15 @@ export interface EvidenceManifest {
   audit: { entries: number; chainValid: boolean; headHash: string };
   scans: Array<{ runId: string; scanner?: string; exitCode?: number; records?: number }>;
   files: EvidenceFileEntry[];
-  signing: { algorithm: 'ed25519'; publicKey: string };
+  signing: {
+    algorithm: 'ed25519';
+    publicKey: string;
+    hybridPqc?: {
+      algorithm: 'ml-dsa-65';
+      publicKeySpki: string;
+      fingerprintSha256: string;
+    };
+  };
 }
 
 export interface CreateEvidenceOptions {
@@ -107,16 +130,22 @@ export interface CreateEvidenceOptions {
   now?: Date;
   /** Explicit 32-byte Ed25519 seed; defaults to the engagement key at .karo/keys/evidence.key. */
   signingKey?: Uint8Array;
+  /** Optional explicit ML-DSA-65 hybrid signing bundle. */
+  pqcKeyPair?: PqcSigningKeyBundle;
+  /** Opt-out flag for classical-only karo-evidence/1 export (primarily for legacy tests). */
+  disablePqc?: boolean;
 }
 
 export interface CreatedEvidenceBundle {
   bundleId: string;
+  format: typeof FORMAT_V1 | typeof FORMAT_V2;
   dir: string;
   files: number;
   findings: number;
   scans: number;
   auditValid: boolean;
   publicKey: string;
+  pqcPublicKey?: string;
 }
 
 export interface EvidenceSigningKey {
@@ -188,15 +217,20 @@ function buildMarkdown(input: {
   manifest: Omit<EvidenceManifest, 'files' | 'signing'>;
   findings: FindingItem[];
   patches: Array<{ slug: string }>;
+  coverage: CoverageGapReport;
+  hybridPqcFingerprint?: string;
 }): string {
   const lines: string[] = [];
   lines.push(`# Karo Evidence Bundle — ${safeMarkdown(input.manifest.engagement, 80)}`);
   lines.push('');
-  lines.push(`- Bundle: \`${input.manifest.bundleId}\``);
+  lines.push(`- Bundle: \`${input.manifest.bundleId}\` (${input.manifest.format})`);
   lines.push(`- Created: ${input.manifest.createdAt}`);
   lines.push(`- Karo version: ${input.manifest.toolVersion}`);
   lines.push(`- Audit chain: ${input.manifest.audit.entries} entries, ${input.manifest.audit.chainValid ? 'VALID' : 'INVALID'}`);
-  lines.push(`- Findings: ${input.manifest.findings.total}`);
+  if (input.hybridPqcFingerprint) {
+    lines.push(`- Hybrid PQC signature: Ed25519 + NIST FIPS 204 ML-DSA-65 (\`${input.hybridPqcFingerprint.slice(0, 24)}...\`)`);
+  }
+  lines.push(`- Findings: ${input.manifest.findings.total} (${input.coverage.rootCauses.length} root causes)`);
   lines.push('');
   lines.push('## Authorized scope');
   lines.push('');
@@ -210,13 +244,14 @@ function buildMarkdown(input: {
   if (input.findings.length === 0) {
     lines.push('_No findings recorded._');
   } else {
-    lines.push('| Severity | Title | Target | Verification | PoC verified | Test |');
-    lines.push('| --- | --- | --- | --- | --- | --- |');
+    lines.push('| Severity | Title | Target | Verification | PoC verified | Test | Repro |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- |');
     for (const f of input.findings) {
       const title = safeMarkdown(f.title, 160);
       const target = safeMarkdown(f.target, 200);
       const status = safeMarkdown(f.verificationStatus ?? 'open', 30);
-      lines.push(`| ${f.severity} | ${title} | ${target} | ${status} | ${f.pocVerified ? 'yes' : 'no'} | ${f.testStatus} |`);
+      const repro = safeMarkdown(`repro/${f.id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48)}.sh`, 80);
+      lines.push(`| ${f.severity} | ${title} | ${target} | ${status} | ${f.pocVerified ? 'yes' : 'no'} | ${f.testStatus} | \`${repro}\` |`);
     }
     const withHistory = input.findings.filter((f) => (f.verificationHistory?.length ?? 0) > 0);
     if (withHistory.length > 0) {
@@ -230,6 +265,23 @@ function buildMarkdown(input: {
         }
       }
     }
+    lines.push('');
+    lines.push('### Root-Cause Clusters & Compliance Mapping');
+    for (const cluster of input.coverage.rootCauses) {
+      const tags = cluster.compliance.map((c) => `${c.framework} ${c.control}`).join('; ');
+      lines.push(
+        `- **${cluster.severity}** \`${safeMarkdown(cluster.title, 120)}\` (${cluster.findingIds.length} instance(s), verified=${cluster.verifiedCount}) — ${safeMarkdown(tags, 240)}`
+      );
+    }
+  }
+  lines.push('');
+  lines.push('## Coverage Gap Map');
+  lines.push('');
+  for (const area of input.coverage.testedAreas) {
+    lines.push(`- Tested: ${safeMarkdown(area, 180)}`);
+  }
+  for (const gap of input.coverage.gaps) {
+    lines.push(`- Gap [${gap.impact}]: ${safeMarkdown(gap.area, 120)} — ${safeMarkdown(gap.reason, 200)}`);
   }
   lines.push('');
   lines.push('## Worktree patches');
@@ -258,7 +310,7 @@ function buildMarkdown(input: {
   lines.push('karo evidence verify <this-directory>');
   lines.push('```');
   lines.push('');
-  lines.push('The command recomputes every SHA-256, re-walks the audit hash chain, and verifies the Ed25519 manifest signature.');
+  lines.push('The command recomputes every SHA-256, re-walks the audit hash chain, and verifies both Ed25519 and ML-DSA-65 signatures (for karo-evidence/2).');
   return lines.join('\n');
 }
 
@@ -266,6 +318,8 @@ function buildHtml(input: {
   manifest: Omit<EvidenceManifest, 'files' | 'signing'>;
   findings: FindingItem[];
   patches: Array<{ slug: string }>;
+  coverage: CoverageGapReport;
+  hybridPqcFingerprint?: string;
 }): string {
   const findingRows = input.findings
     .map(
@@ -276,6 +330,27 @@ function buildHtml(input: {
         <td>${htmlEscape(f.verificationStatus ?? 'open')}</td>
         <td>${f.pocVerified ? 'Yes' : 'No'}</td>
         <td>${htmlEscape(f.testStatus)}</td>
+      </tr>`
+    )
+    .join('\n');
+
+  const clusterRows = input.coverage.rootCauses
+    .map(
+      (c) => `<tr>
+        <td><span class="sev sev-${htmlEscape(c.severity)}">${htmlEscape(c.severity)}</span></td>
+        <td>${htmlEscape(c.title)}</td>
+        <td>${c.findingIds.length} (${c.verifiedCount} verified)</td>
+        <td>${c.compliance.map((t) => `<code>${htmlEscape(t.framework)}: ${htmlEscape(t.control)}</code>`).join(' ')}</td>
+      </tr>`
+    )
+    .join('\n');
+
+  const gapRows = input.coverage.gaps
+    .map(
+      (g) => `<tr>
+        <td><span class="sev sev-${g.impact === 'HIGH' ? 'CRIT' : g.impact === 'MED' ? 'MED' : 'LOW'}">${htmlEscape(g.impact)}</span></td>
+        <td>${htmlEscape(g.area)}</td>
+        <td>${htmlEscape(g.reason)}</td>
       </tr>`
     )
     .join('\n');
@@ -320,16 +395,17 @@ function buildHtml(input: {
 <body>
   <h1>Karo Evidence Bundle</h1>
   <div class="meta">
-    ${htmlEscape(input.manifest.engagement)} · <code>${htmlEscape(input.manifest.bundleId)}</code> · ${htmlEscape(input.manifest.createdAt)} · Karo ${htmlEscape(input.manifest.toolVersion)}
+    ${htmlEscape(input.manifest.engagement)} · <code>${htmlEscape(input.manifest.bundleId)}</code> · <code>${htmlEscape(input.manifest.format)}</code> · ${htmlEscape(input.manifest.createdAt)} · Karo ${htmlEscape(input.manifest.toolVersion)}
   </div>
 
-  <h2>Integrity</h2>
+  <h2>Integrity &amp; Hybrid Cryptography</h2>
   <table>
-    <tr><th>Audit chain</th><th>Entries</th><th>Head hash</th></tr>
+    <tr><th>Audit chain</th><th>Entries</th><th>Head hash</th><th>Signature Suite</th></tr>
     <tr>
       <td class="${input.manifest.audit.chainValid ? 'ok' : 'bad'}">${input.manifest.audit.chainValid ? 'VALID' : 'INVALID'}</td>
       <td>${input.manifest.audit.entries}</td>
       <td><code>${htmlEscape(input.manifest.audit.headHash.slice(0, 32))}…</code></td>
+      <td>${input.hybridPqcFingerprint ? `<code>Ed25519 + ML-DSA-65</code> (<code>${htmlEscape(input.hybridPqcFingerprint.slice(0, 16))}…</code>)` : '<code>Ed25519</code>'}</td>
     </tr>
   </table>
 
@@ -351,6 +427,22 @@ function buildHtml(input: {
   </table>`
   }
 
+  ${
+    input.coverage.rootCauses.length > 0
+      ? `<h2>Root-Cause Dedupe &amp; Compliance Mapping</h2>
+  <table>
+    <tr><th>Severity</th><th>Root Cause</th><th>Instances</th><th>DPDP / CERT-In / PCI / SOC2 / CNSA</th></tr>
+    ${clusterRows}
+  </table>`
+      : ''
+  }
+
+  <h2>Coverage Gap Map</h2>
+  <table>
+    <tr><th>Impact</th><th>Untested / Bounded Area</th><th>Reason</th></tr>
+    ${gapRows}
+  </table>
+
   <h2>Worktree patches</h2>
   ${input.patches.length === 0 ? '<p class="verify">No fix worktrees present.</p>' : `<ul>${patchItems}</ul>`}
 
@@ -365,7 +457,7 @@ function buildHtml(input: {
   }
 
   <h2>Verification</h2>
-  <p class="verify">Run <code>karo evidence verify &lt;this-directory&gt;</code> to recompute every SHA-256, re-walk the audit chain, and verify the Ed25519 signature.</p>
+  <p class="verify">Run <code>karo evidence verify &lt;this-directory&gt;</code> to recompute every SHA-256, re-walk the audit chain, and verify both Ed25519 and ML-DSA-65 signatures.</p>
 </body>
 </html>`;
 }
@@ -374,20 +466,22 @@ const README = `Karo evidence bundle
 ====================
 
 Contents
-- manifest.json : file hashes, scope snapshot, audit summary, signing public key
-- manifest.sig  : Ed25519 signature over the exact bytes of manifest.json
-- findings.json : redacted findings snapshot
-- audit.jsonl   : hash-chained audit ledger
-- patches/      : worktree status + git diff (truncated at 2 MiB per patch)
-- scans/        : raw scoped-scanner output and command metadata
-- report.md / report.html : human-readable summaries
+- manifest.json     : file hashes, scope snapshot, audit summary, signing public keys
+- manifest.sig      : Ed25519 signature over manifest.json
+- manifest.pqc.sig  : NIST FIPS 204 ML-DSA-65 signature over domain-separated manifest.json (v2)
+- findings.json     : redacted findings snapshot
+- coverage.json     : root-cause clusters, compliance tags, and honest coverage gap map
+- repro/            : standalone per-finding .sh and .ps1 replay scripts
+- audit.jsonl       : hash-chained audit ledger
+- patches/          : worktree status + git diff (truncated at 2 MiB per patch)
+- scans/            : raw scoped-scanner output and command metadata
+- report.md / report.html : human-readable script-free summaries
 
 Verify with:
   karo evidence verify <this-directory>
 
-Trust: the signature proves the bundle is internally consistent and unmodified. To bind it to an
-identity, compare the public key in manifest.json against the engagement key published out of band
-(.karo/keys/evidence.pub).
+Trust: signatures prove internal consistency and tamper-evidence after export. To bind an export
+to an engagement identity, verify .karo/keys/evidence.pub and .karo/keys/evidence.pqc.pub out of band.
 `;
 
 export async function createEvidenceBundle(
@@ -531,8 +625,34 @@ export async function createEvidenceBundle(
     bySeverity[finding.severity] = (bySeverity[finding.severity] ?? 0) + 1;
   }
 
+  const usePqc = !opts.disablePqc && isMlDsa65Supported();
+  const format = usePqc ? FORMAT_V2 : FORMAT_V1;
+  const pqcKeys = usePqc ? (opts.pqcKeyPair ?? loadOrCreatePqcSigningKey(repoRoot)) : undefined;
+
+  // Per-finding standalone replay scripts (repro/<id>.sh & .ps1).
+  if (sanitizedFindings.length > 0) {
+    fs.mkdirSync(path.join(dir, 'repro'), { recursive: true });
+    for (const f of sanitizedFindings) {
+      const repro = buildFindingReproScripts(f, opts.scope);
+      fs.writeFileSync(path.join(dir, repro.shPath), repro.shContent, 'utf8');
+      record(repro.shPath, 'repro');
+      fs.writeFileSync(path.join(dir, repro.ps1Path), repro.ps1Content, 'utf8');
+      record(repro.ps1Path, 'repro');
+    }
+  }
+
+  // Coverage Gap Map, root-cause clusters, and compliance mapping.
+  const coverage = buildCoverageGapReport({
+    scope: opts.scope,
+    findings: sanitizedFindings,
+    scans,
+    now,
+  });
+  fs.writeFileSync(path.join(dir, 'coverage.json'), JSON.stringify(coverage, null, 2), 'utf8');
+  record('coverage.json', 'coverage');
+
   const overview = {
-    format: FORMAT as typeof FORMAT,
+    format,
     bundleId,
     createdAt: now.toISOString(),
     toolVersion: opts.toolVersion,
@@ -551,11 +671,23 @@ export async function createEvidenceBundle(
   };
 
   // Reports (script-free HTML; Markdown with HTML escaped).
-  const reportMd = buildMarkdown({ manifest: overview, findings: sanitizedFindings, patches });
+  const reportMd = buildMarkdown({
+    manifest: overview,
+    findings: sanitizedFindings,
+    patches,
+    coverage,
+    hybridPqcFingerprint: pqcKeys?.fingerprintSha256,
+  });
   fs.writeFileSync(path.join(dir, 'report.md'), reportMd, 'utf8');
   record('report.md', 'report');
 
-  const reportHtml = buildHtml({ manifest: overview, findings: sanitizedFindings, patches });
+  const reportHtml = buildHtml({
+    manifest: overview,
+    findings: sanitizedFindings,
+    patches,
+    coverage,
+    hybridPqcFingerprint: pqcKeys?.fingerprintSha256,
+  });
   fs.writeFileSync(path.join(dir, 'report.html'), reportHtml, 'utf8');
   record('report.html', 'report');
 
@@ -569,7 +701,19 @@ export async function createEvidenceBundle(
   const manifest: EvidenceManifest = {
     ...overview,
     files: files.sort((a, b) => a.path.localeCompare(b.path)),
-    signing: { algorithm: 'ed25519', publicKey: Buffer.from(publicKey).toString('base64url') },
+    signing: {
+      algorithm: 'ed25519',
+      publicKey: Buffer.from(publicKey).toString('base64url'),
+      ...(pqcKeys
+        ? {
+            hybridPqc: {
+              algorithm: 'ml-dsa-65',
+              publicKeySpki: pqcKeys.publicKeySpkiBase64,
+              fingerprintSha256: pqcKeys.fingerprintSha256,
+            },
+          }
+        : {}),
+    },
   };
   const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2), 'utf8');
   fs.writeFileSync(path.join(dir, 'manifest.json'), manifestBytes);
@@ -577,26 +721,36 @@ export async function createEvidenceBundle(
   const signature = await ed.signAsync(manifestBytes, signingKey);
   fs.writeFileSync(path.join(dir, 'manifest.sig'), `${Buffer.from(signature).toString('base64')}\n`, 'utf8');
 
+  if (pqcKeys) {
+    const pqcSig = signManifestPqc(manifestBytes, pqcKeys.privateKeyPem);
+    fs.writeFileSync(path.join(dir, 'manifest.pqc.sig'), `${pqcSig}\n`, 'utf8');
+  }
+
   return {
     bundleId,
+    format,
     dir,
     files: files.length + 1,
     findings: sanitizedFindings.length,
     scans: scans.length,
     auditValid,
     publicKey: Buffer.from(publicKey).toString('hex'),
+    pqcPublicKey: pqcKeys?.fingerprintSha256,
   };
 }
 
 export interface EvidenceVerification {
   valid: boolean;
+  format?: string;
   manifestValid: boolean;
   signatureValid: boolean;
+  pqcSignatureValid?: boolean;
   filesValid: boolean;
   auditValid: boolean;
   errors: string[];
   bundleId?: string;
   publicKey?: string;
+  pqcPublicKey?: string;
 }
 
 function isSafeRelativePath(relPath: string): boolean {
@@ -636,18 +790,21 @@ function walkBundleFiles(root: string, maxDepth = 32): string[] {
   return out;
 }
 
-/** Independently verifies a bundle using only its contents. */
+/** Independently verifies a bundle using only its contents (v1 Ed25519 or v2 hybrid Ed25519 + ML-DSA-65). */
 export async function verifyEvidenceBundle(
   dir: string,
-  opts: { expectedPublicKeyHex?: string } = {}
+  opts: { expectedPublicKeyHex?: string; expectedPqcKeyHex?: string; requirePqc?: boolean } = {}
 ): Promise<EvidenceVerification> {
   const errors: string[] = [];
   let manifestValid = false;
   let signatureValid = false;
+  let pqcSignatureValid: boolean | undefined;
   let filesValid = false;
   let auditValid = false;
   let bundleId: string | undefined;
+  let format: string | undefined;
   let publicKeyHex: string | undefined;
+  let pqcPublicKey: string | undefined;
 
   const manifestPath = path.join(dir, 'manifest.json');
   if (!fs.existsSync(manifestPath)) {
@@ -661,8 +818,10 @@ export async function verifyEvidenceBundle(
   let manifest: EvidenceManifest;
   try {
     manifest = JSON.parse(manifestBytes.toString('utf8')) as EvidenceManifest;
+    const isKnownFormat = manifest.format === FORMAT_V1 || manifest.format === FORMAT_V2;
+    format = typeof manifest.format === 'string' ? manifest.format : undefined;
     manifestValid =
-      manifest.format === FORMAT &&
+      isKnownFormat &&
       typeof manifest.bundleId === 'string' &&
       Array.isArray(manifest.files) &&
       Boolean(manifest.signing) &&
@@ -694,6 +853,48 @@ export async function verifyEvidenceBundle(
     }
   } catch (err) {
     errors.push(`Signature check error: ${String(err)}`);
+  }
+
+  // Hybrid NIST FIPS 204 verification: karo-evidence/2 never allows downgrade to Ed25519-only.
+  if (manifest.format === FORMAT_V2) {
+    pqcSignatureValid = false;
+    const pqcSpec = manifest.signing?.hybridPqc;
+    const pqcSigPath = path.join(dir, 'manifest.pqc.sig');
+    if (!pqcSpec || pqcSpec.algorithm !== 'ml-dsa-65' || typeof pqcSpec.publicKeySpki !== 'string') {
+      errors.push('karo-evidence/2 manifest is missing hybrid ML-DSA-65 signing metadata.');
+    } else if (!fs.existsSync(pqcSigPath)) {
+      errors.push('manifest.pqc.sig is missing (downgrade rejected).');
+    } else {
+      try {
+        const derived = deriveSpkiFields(
+          crypto
+            .createPublicKey({ key: Buffer.from(pqcSpec.publicKeySpki, 'base64'), format: 'der', type: 'spki' })
+            .export({ format: 'pem', type: 'spki' })
+            .toString()
+        );
+        pqcPublicKey = derived.fingerprintSha256;
+        const pqcSigB64 = fs.readFileSync(pqcSigPath, 'utf8').trim();
+        const verifiedPqc = verifyManifestPqc(manifestBytes, pqcSigB64, pqcSpec.publicKeySpki);
+        if (!verifiedPqc) {
+          errors.push('Manifest ML-DSA-65 PQC signature verification failed.');
+        } else if (derived.fingerprintSha256 !== pqcSpec.fingerprintSha256) {
+          errors.push('Manifest ML-DSA-65 public key fingerprint mismatch.');
+        } else {
+          pqcSignatureValid = true;
+        }
+        const expectedPqc = opts.expectedPqcKeyHex?.trim().toLowerCase().replace(/^0x/, '');
+        if (expectedPqc && pqcPublicKey !== expectedPqc) {
+          pqcSignatureValid = false;
+          errors.push('Manifest ML-DSA-65 public key does not match the pinned expected PQC key.');
+        }
+      } catch (err) {
+        pqcSignatureValid = false;
+        errors.push(`PQC signature check error: ${String(err)}`);
+      }
+    }
+  } else if (opts.requirePqc || opts.expectedPqcKeyHex) {
+    pqcSignatureValid = false;
+    errors.push('Bundle uses legacy karo-evidence/1 without hybrid ML-DSA-65 signature.');
   }
 
   const manifestFiles = Array.isArray(manifest.files) ? manifest.files : [];
@@ -747,6 +948,7 @@ export async function verifyEvidenceBundle(
   );
   for (const relPath of walkBundleFiles(dir)) {
     if (relPath === 'manifest.json' || relPath === 'manifest.sig') continue;
+    if (manifest.format === FORMAT_V2 && relPath === 'manifest.pqc.sig') continue;
     let stat: fs.Stats;
     try {
       stat = fs.lstatSync(path.join(dir, relPath));
@@ -773,6 +975,19 @@ export async function verifyEvidenceBundle(
     errors.push('audit.jsonl is missing.');
   }
 
-  const valid = manifestValid && signatureValid && filesValid && auditValid;
-  return { valid, manifestValid, signatureValid, filesValid, auditValid, errors, bundleId, publicKey: publicKeyHex };
+  const pqcOk = manifest.format === FORMAT_V2 ? pqcSignatureValid === true : pqcSignatureValid !== false;
+  const valid = manifestValid && signatureValid && pqcOk && filesValid && auditValid;
+  return {
+    valid,
+    format,
+    manifestValid,
+    signatureValid,
+    pqcSignatureValid,
+    filesValid,
+    auditValid,
+    errors,
+    bundleId,
+    publicKey: publicKeyHex,
+    pqcPublicKey,
+  };
 }

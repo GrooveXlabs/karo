@@ -61,11 +61,32 @@ export interface BrowserPolicyState {
 export interface EvidenceExportResult {
   ok: boolean;
   bundleId?: string;
+  format?: string;
   dir?: string;
   files?: number;
   auditValid?: boolean;
   verified?: boolean;
+  pqcVerified?: boolean;
   publicKey?: string;
+  pqcPublicKey?: string;
+  error?: string;
+}
+
+export interface PqcAuditUiResult {
+  ok: boolean;
+  repoFilesScanned: number;
+  findingsCount: number;
+  tlsProtocol?: string;
+  tlsCipher?: string;
+  error?: string;
+}
+
+export interface OcrIngestUiResult {
+  ok: boolean;
+  provider: string;
+  filePath?: string;
+  acceptedCount: number;
+  blockedCount: number;
   error?: string;
 }
 
@@ -130,6 +151,12 @@ export interface KaroDesktopApi {
     nextCommand?: string;
   }>;
   exportEvidenceBundle: () => Promise<EvidenceExportResult>;
+  runPqcAudit: (targetUrl?: string) => Promise<PqcAuditUiResult>;
+  ingestOcrDocument: (opts: {
+    provider: 'local-text' | 'unlimited-ocr' | 'ollama-glm-ocr' | 'cloud-vlm';
+    localEndpointUrl?: string;
+    modelSlug?: string;
+  }) => Promise<OcrIngestUiResult>;
   confirmCloudEgress: (acceptedWarning: boolean) => Promise<{ cloudEgressOptedIn: boolean }>;
   revokeApprovalGrants: () => Promise<{ revoked: number }>;
   respondApproval: (decision: ApprovalDecision) => Promise<{ recorded: boolean }>;

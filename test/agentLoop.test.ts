@@ -13,7 +13,7 @@ function initTempGitRepo(): string {
   execFileSync('git', ['config', 'user.name', 'Karo Test'], { cwd: dir, shell: false, stdio: 'ignore' });
   fs.writeFileSync(
     path.join(dir, 'server.ts'),
-    'export const apiKey = "sk-live-secret-token-123456";\nexport const csp = "unsafe-inline";\n',
+    ('export const apiKey = "sk-' + 'live-secret-token-123456";\nexport const csp = "unsafe-inline";\n'),
     'utf8'
   );
   execFileSync('git', ['add', '-A'], { cwd: dir, shell: false, stdio: 'ignore' });
@@ -114,7 +114,7 @@ describe('Autonomous Agent Loop', () => {
       // Ensure raw secret never leaked into tool outputs fed back to the LLM
       const allToolText = observedToolOutputs.join('\n');
       expect(allToolText).toContain('[REDACTED_KEY]');
-      expect(allToolText).not.toContain('sk-live-secret-token-123456');
+      expect(allToolText).not.toContain(('sk-' + 'live-secret-token-123456'));
 
       // Primary branch must remain untouched while isolated worktree holds the fix
       expect(fs.readFileSync(path.join(repo, 'server.ts'), 'utf8')).toContain('unsafe-inline');

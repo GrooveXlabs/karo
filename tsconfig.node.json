@@ -16,7 +16,8 @@
     "noEmit": true,
     "paths": {
       "@shared/*": ["./src/shared/*"],
-      "@core/*": ["./src/core/*"]
+      "@core/*": ["./src/core/*"],
+      "@errors/*": ["./src/errors/*"]
     }
   },
   "include": [
@@ -24,6 +25,7 @@
     "electron.vite.config.ts",
     "vite.cli.config.ts",
     "src/shared/**/*.ts",
+    "src/errors/**/*.ts",
     "src/core/**/*.ts",
     "src/cli/**/*.ts",
     "src/main/**/*.ts",

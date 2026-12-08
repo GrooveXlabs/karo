@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  CURRENT_SCHEMA_VERSION,
   FindingItemSchema,
   ScopeConfigSchema,
   type AccessMode,
@@ -10,6 +11,11 @@ import {
   type HeaderAuditReport,
   type ScopeConfig,
 } from '@shared/schemas';
+import {
+  loadConfigWithMigrationCheck,
+  type ConfigDeprecationWarning,
+} from '@core/config/configMigration';
+import { createLogger, type KaroLogger } from '@core/logging/logger';
 import { runAgentLoop } from '@core/agent/agentLoop';
 import {
   executeScopedTool,
@@ -66,16 +72,25 @@ export function loadOrCreateScope(
   overrides?: Partial<
     Pick<
       ScopeConfig,
-      'engagementName' | 'allowedTargets' | 'deniedTargets' | 'allowPrivateNetwork' | 'browserCapability' | 'screenshotEgress'
+      | 'engagementName'
+      | 'allowedTargets'
+      | 'deniedTargets'
+      | 'allowPrivateNetwork'
+      | 'browserCapability'
+      | 'screenshotEgress'
+      | 'locale'
+      | 'budgets'
+      | 'plugins'
     >
-  >
+  >,
+  opts?: { logger?: KaroLogger }
 ): ScopeConfig {
   const scopePath = getScopePath(repoRoot);
   if (fs.existsSync(scopePath) && !overrides) {
-    const raw = JSON.parse(fs.readFileSync(scopePath, 'utf8'));
-    return ScopeConfigSchema.parse({ ...raw, repoRoot });
+    return loadConfigWithMigrationCheck(repoRoot, { logger: opts?.logger }).config;
   }
   const base: ScopeConfig = ScopeConfigSchema.parse({
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     version: 1,
     engagementName: (overrides?.engagementName ?? path.basename(repoRoot).replace(/[^a-zA-Z0-9._-]/g, '_')) || 'default',
     repoRoot,
@@ -84,6 +99,9 @@ export function loadOrCreateScope(
     allowPrivateNetwork: overrides?.allowPrivateNetwork ?? false,
     browserCapability: overrides?.browserCapability ?? 'read-only',
     screenshotEgress: overrides?.screenshotEgress ?? 'deny',
+    ...(overrides?.locale !== undefined ? { locale: overrides.locale } : {}),
+    ...(overrides?.budgets !== undefined ? { budgets: overrides.budgets } : {}),
+    ...(overrides?.plugins !== undefined ? { plugins: overrides.plugins } : {}),
     createdAt: new Date().toISOString(),
   });
   fs.mkdirSync(getKaroDir(repoRoot), { recursive: true });
@@ -109,14 +127,35 @@ export class KaroRuntime {
   private findings: FindingItem[];
   private lastProxyStats: EgressProxySummary | null = null;
   private ai = new RouterClient();
+  private logger: KaroLogger;
+  private migrationWarnings: ConfigDeprecationWarning[] = [];
 
-  constructor(private readonly repoRoot: string, gateOpts?: { nowFn?: () => number; timeoutMs?: number }) {
-    this.scope = loadOrCreateScope(repoRoot);
+  constructor(
+    private readonly repoRoot: string,
+    gateOpts?: { nowFn?: () => number; timeoutMs?: number; logger?: KaroLogger }
+  ) {
+    this.logger = gateOpts?.logger ?? createLogger({ component: 'runtime', quiet: true });
+    const scopePath = getScopePath(repoRoot);
+    if (fs.existsSync(scopePath)) {
+      const checked = loadConfigWithMigrationCheck(repoRoot, { logger: gateOpts?.logger });
+      this.scope = checked.config;
+      this.migrationWarnings = checked.warnings;
+    } else {
+      this.scope = loadOrCreateScope(repoRoot, undefined, { logger: gateOpts?.logger });
+    }
     this.engine = new ScopeEngine(this.scope);
     this.ledger = new AuditLedger(getLedgerPath(repoRoot));
     this.worktrees = new WorktreeManager(repoRoot);
     this.approvalGate = new ApprovalGate(this.ledger, gateOpts);
     this.findings = loadFindingsSqlite(repoRoot);
+  }
+
+  getLogger(): KaroLogger {
+    return this.logger;
+  }
+
+  getMigrationWarnings(): ConfigDeprecationWarning[] {
+    return [...this.migrationWarnings];
   }
 
   getStorageStatus(): StorageStatus {
@@ -180,6 +219,9 @@ export class KaroRuntime {
         | 'nucleiTemplatesDir'
         | 'ffufWordlistsDir'
         | 'semgrepRulesDir'
+        | 'locale'
+        | 'budgets'
+        | 'plugins'
       >
     >
   ): ScopeConfig {

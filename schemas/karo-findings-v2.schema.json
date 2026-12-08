@@ -1,0 +1,771 @@
+{
+  "$id": "https://karo.bhaaratxa.com/schemas/karo-findings-v2.schema.json",
+  "title": "Karo Findings Snapshot v2",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "severity": {
+        "type": "string",
+        "enum": [
+          "CRIT",
+          "HIGH",
+          "MED",
+          "LOW",
+          "INFO"
+        ]
+      },
+      "title": {
+        "type": "string"
+      },
+      "target": {
+        "type": "string"
+      },
+      "description": {
+        "type": "string"
+      },
+      "pocCommand": {
+        "type": "string"
+      },
+      "pocVerified": {
+        "type": "boolean"
+      },
+      "worktreeBranch": {
+        "type": "string"
+      },
+      "worktreeSlug": {
+        "type": "string"
+      },
+      "diffSummary": {
+        "type": "string"
+      },
+      "testStatus": {
+        "default": "pending",
+        "type": "string",
+        "enum": [
+          "pending",
+          "passed",
+          "failed"
+        ]
+      },
+      "verificationStatus": {
+        "default": "open",
+        "type": "string",
+        "enum": [
+          "open",
+          "patched",
+          "asserting",
+          "verified",
+          "partial",
+          "regression",
+          "inconclusive"
+        ]
+      },
+      "pocSpec": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "http_poc"
+              },
+              "method": {
+                "default": "GET",
+                "type": "string",
+                "enum": [
+                  "GET",
+                  "HEAD",
+                  "POST"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "format": "uri"
+              },
+              "headers": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 16384
+              },
+              "expectVulnerable": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 599
+                      },
+                      {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "integer",
+                          "minimum": 100,
+                          "maximum": 599
+                        }
+                      }
+                    ]
+                  },
+                  "bodyIncludes": {
+                    "type": "string",
+                    "maxLength": 500
+                  },
+                  "bodyExcludes": {
+                    "type": "string",
+                    "maxLength": 500
+                  },
+                  "headerName": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "headerValueIncludes": {
+                    "type": "string",
+                    "maxLength": 300
+                  }
+                },
+                "additionalProperties": false
+              },
+              "expectPatched": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 599
+                      },
+                      {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "integer",
+                          "minimum": 100,
+                          "maximum": 599
+                        }
+                      }
+                    ]
+                  },
+                  "bodyIncludes": {
+                    "type": "string",
+                    "maxLength": 500
+                  },
+                  "bodyExcludes": {
+                    "type": "string",
+                    "maxLength": 500
+                  },
+                  "headerName": {
+                    "type": "string",
+                    "maxLength": 120
+                  },
+                  "headerValueIncludes": {
+                    "type": "string",
+                    "maxLength": 300
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "kind",
+              "method",
+              "url",
+              "expectVulnerable",
+              "expectPatched"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "worktree_command"
+              },
+              "command": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 500
+              },
+              "expectVulnerableExit": {
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "expectPatchedExit": {
+                "default": 0,
+                "type": "integer",
+                "minimum": -9007199254740991,
+                "maximum": 9007199254740991
+              },
+              "stdoutIncludes": {
+                "type": "string",
+                "maxLength": 500
+              }
+            },
+            "required": [
+              "kind",
+              "command",
+              "expectPatchedExit"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "baselineResult": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "baseline",
+              "replay"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "http_poc",
+              "worktree_command"
+            ]
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "statusAfter": {
+            "type": "string",
+            "enum": [
+              "open",
+              "patched",
+              "asserting",
+              "verified",
+              "partial",
+              "regression",
+              "inconclusive"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "worktreeSlug": {
+            "type": "string"
+          },
+          "diffSha256": {
+            "type": "string"
+          },
+          "executedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "kind",
+          "passed",
+          "statusAfter",
+          "summary",
+          "executedAt"
+        ],
+        "additionalProperties": false
+      },
+      "replayResult": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "baseline",
+              "replay"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "http_poc",
+              "worktree_command"
+            ]
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "statusAfter": {
+            "type": "string",
+            "enum": [
+              "open",
+              "patched",
+              "asserting",
+              "verified",
+              "partial",
+              "regression",
+              "inconclusive"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "worktreeSlug": {
+            "type": "string"
+          },
+          "diffSha256": {
+            "type": "string"
+          },
+          "executedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "kind",
+          "passed",
+          "statusAfter",
+          "summary",
+          "executedAt"
+        ],
+        "additionalProperties": false
+      },
+      "verificationHistory": {
+        "default": [],
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "baseline",
+                "replay"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "http_poc",
+                "worktree_command"
+              ]
+            },
+            "passed": {
+              "type": "boolean"
+            },
+            "statusAfter": {
+              "type": "string",
+              "enum": [
+                "open",
+                "patched",
+                "asserting",
+                "verified",
+                "partial",
+                "regression",
+                "inconclusive"
+              ]
+            },
+            "summary": {
+              "type": "string"
+            },
+            "worktreeSlug": {
+              "type": "string"
+            },
+            "diffSha256": {
+              "type": "string"
+            },
+            "executedAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode",
+            "kind",
+            "passed",
+            "statusAfter",
+            "summary",
+            "executedAt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "assertions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "exploit_fails",
+                "targeted_suite",
+                "build",
+                "typecheck",
+                "coverage_delta",
+                "negative_control",
+                "revert_confirm"
+              ]
+            },
+            "description": {
+              "type": "string",
+              "maxLength": 400
+            },
+            "required": {
+              "default": true,
+              "type": "boolean"
+            },
+            "repeats": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 300000
+            },
+            "method": {
+              "type": "string",
+              "enum": [
+                "GET",
+                "HEAD",
+                "POST",
+                "PUT",
+                "PATCH",
+                "DELETE"
+              ]
+            },
+            "url": {
+              "type": "string",
+              "format": "uri"
+            },
+            "headers": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "body": {
+              "type": "string",
+              "maxLength": 16384
+            },
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            },
+            "baselineUrl": {
+              "type": "string",
+              "format": "uri"
+            },
+            "baselineRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "baselineCoveragePct": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "currentCoveragePct": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "matcher": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 100,
+                      "maximum": 599
+                    },
+                    {
+                      "minItems": 1,
+                      "type": "array",
+                      "items": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 599
+                      }
+                    }
+                  ]
+                },
+                "bodyIncludes": {
+                  "type": "string",
+                  "maxLength": 1000
+                },
+                "bodyExcludes": {
+                  "type": "string",
+                  "maxLength": 1000
+                },
+                "headerName": {
+                  "type": "string",
+                  "maxLength": 120
+                },
+                "headerValueIncludes": {
+                  "type": "string",
+                  "maxLength": 300
+                },
+                "exitCode": {
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
+                },
+                "stdoutIncludes": {
+                  "type": "string",
+                  "maxLength": 1000
+                },
+                "stderrExcludes": {
+                  "type": "string",
+                  "maxLength": 1000
+                },
+                "coverageDeltaMin": {
+                  "type": "number"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "kind",
+            "required",
+            "matcher"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "lastAssertionSuite": {
+        "type": "object",
+        "properties": {
+          "findingId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "statusBefore": {
+            "type": "string",
+            "enum": [
+              "open",
+              "patched",
+              "asserting",
+              "verified",
+              "partial",
+              "regression",
+              "inconclusive"
+            ]
+          },
+          "statusAfter": {
+            "type": "string",
+            "enum": [
+              "open",
+              "patched",
+              "asserting",
+              "verified",
+              "partial",
+              "regression",
+              "inconclusive"
+            ]
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "assertionId": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "exploit_fails",
+                    "targeted_suite",
+                    "build",
+                    "typecheck",
+                    "coverage_delta",
+                    "negative_control",
+                    "revert_confirm"
+                  ]
+                },
+                "required": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "passed": {
+                  "type": "boolean"
+                },
+                "inconclusive": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "skipped": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "repeatsPlanned": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "repeatsCompleted": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "repeatsPassed": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "deterministic": {
+                  "type": "boolean"
+                },
+                "durationMs": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "summary": {
+                  "type": "string",
+                  "maxLength": 1000
+                },
+                "error": {
+                  "type": "string",
+                  "maxLength": 1000
+                },
+                "executedAt": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "assertionId",
+                "kind",
+                "required",
+                "passed",
+                "inconclusive",
+                "skipped",
+                "repeatsPlanned",
+                "repeatsCompleted",
+                "repeatsPassed",
+                "deterministic",
+                "durationMs",
+                "summary",
+                "executedAt"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "totalDurationMs": {
+            "type": "number",
+            "minimum": 0
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 1000
+          },
+          "executedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "findingId",
+          "statusBefore",
+          "statusAfter",
+          "passed",
+          "records",
+          "totalDurationMs",
+          "summary",
+          "executedAt"
+        ],
+        "additionalProperties": false
+      },
+      "impactMeta": {
+        "type": "object",
+        "properties": {
+          "baseRef": {
+            "type": "string",
+            "minLength": 1
+          },
+          "changedFiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "affectedEndpoints": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "targetedTests": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "importerCount": {
+            "default": 0,
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "truncated": {
+            "default": false,
+            "type": "boolean"
+          },
+          "scannedAt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "baseRef",
+          "changedFiles",
+          "affectedEndpoints",
+          "targetedTests",
+          "importerCount",
+          "truncated",
+          "scannedAt"
+        ],
+        "additionalProperties": false
+      },
+      "createdAt": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "severity",
+      "title",
+      "target",
+      "pocCommand",
+      "pocVerified",
+      "testStatus",
+      "verificationStatus",
+      "verificationHistory"
+    ],
+    "additionalProperties": false
+  }
+}

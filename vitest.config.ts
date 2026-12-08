@@ -9,6 +9,7 @@ export default defineConfig({
     alias: {
       '@shared': path.resolve(rootDir, 'src/shared'),
       '@core': path.resolve(rootDir, 'src/core'),
+      '@errors': path.resolve(rootDir, 'src/errors'),
     },
   },
   test: {

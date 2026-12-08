@@ -13,6 +13,10 @@ export interface WorktreeInfo {
 export class WorktreeManager {
   constructor(private readonly repoRoot: string) {}
 
+  getRepoRoot(): string {
+    return this.repoRoot;
+  }
+
   private runGit(args: string[], cwd = this.repoRoot): string {
     return execFileSync('git', args, {
       cwd,
@@ -80,6 +84,33 @@ export class WorktreeManager {
 
     this.runGit(['worktree', 'add', '-b', branch, worktreePath, 'HEAD']);
     return { slug, branch, worktreePath };
+  }
+
+  getWorktreePath(slug: string): string | null {
+    if (!SAFE_SLUG_RE.test(slug)) {
+      return null;
+    }
+    const worktreePath = path.join(this.repoRoot, '.karo', 'worktrees', slug);
+    return fs.existsSync(worktreePath) ? worktreePath : null;
+  }
+
+  async withDetachedHeadWorktree<T>(fn: (baselineDir: string) => Promise<T>): Promise<T> {
+    if (!this.isGitRepo() || !this.hasCommits()) {
+      throw new Error('Target directory must be an initialized Git repository with commits for revert confirmation.');
+    }
+    const worktreesRoot = path.join(this.repoRoot, '.karo', 'worktrees');
+    fs.mkdirSync(worktreesRoot, { recursive: true });
+    const tempDir = path.join(worktreesRoot, `_baseline-${process.pid}-${Date.now()}`);
+    this.runGit(['worktree', 'add', '--detach', tempDir, 'HEAD']);
+    try {
+      return await fn(tempDir);
+    } finally {
+      try {
+        this.runGit(['worktree', 'remove', '--force', tempDir]);
+      } catch {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }
   }
 
   getDiff(slug: string): string {

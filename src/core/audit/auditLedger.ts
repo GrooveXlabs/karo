@@ -27,6 +27,10 @@ export class AuditLedger {
     return this.ledgerPath;
   }
 
+  getLastHash(): string {
+    return this.readLastState().prevHash;
+  }
+
   private readLastState(): { seq: number; prevHash: string } {
     if (!fs.existsSync(this.ledgerPath)) {
       return { seq: 0, prevHash: GENESIS_HASH };

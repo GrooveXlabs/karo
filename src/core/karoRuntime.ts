@@ -6,11 +6,26 @@ import {
   ScopeConfigSchema,
   type AccessMode,
   type AgentStepTrace,
+  type AssertionMatcher,
+  type AssertionSpec,
+  type AssertionSuiteResult,
+  type BypassSweepReport,
   type EffortLevel,
   type FindingItem,
   type HeaderAuditReport,
+  type RegressionGenerationRecord,
   type ScopeConfig,
 } from '@shared/schemas';
+import {
+  KARO_BUDGETS,
+  createBudgetController,
+  throwIfAborted,
+} from '@core/execution/budgets';
+import { loadRunCheckpoint, saveRunCheckpoint } from '@core/execution/runCheckpoint';
+import { runFixBypassSweep, type ServiceFingerprint } from '@core/bypass/fixBypassEngine';
+import { generateRegressionTest } from '@core/regression/regressionGenerator';
+import { runAssertionSuite } from '@core/verify/assertionEngine';
+import { KaroError } from '@errors/codes';
 import {
   loadConfigWithMigrationCheck,
   type ConfigDeprecationWarning,
@@ -414,6 +429,300 @@ export class KaroRuntime {
         }
       }
       return outcome;
+    });
+  }
+
+  /** Runs multi-assertion §7 verification suite against a finding and updates deterministic status. */
+  async verifyFindingAssertions(input: {
+    findingId: string;
+    assertions?: AssertionSpec[];
+    accessMode: AccessMode;
+    actor?: string;
+    signal?: AbortSignal;
+    dnsLookup?: DnsLookupFn;
+    bypassSurvives?: boolean;
+  }): Promise<{ finding: FindingItem; suite: AssertionSuiteResult }> {
+    return withFindingVerifyLock(input.findingId, async () => {
+      const idx = this.findings.findIndex((f) => f.id === input.findingId);
+      const targetFinding = this.findings[idx];
+      if (idx === -1 || !targetFinding) {
+        throw new KaroError({
+          code: 'KARO_CONFIG_FINDING_NOT_FOUND',
+          errorClass: 'config',
+          what: `Finding '${input.findingId}' does not exist in this workspace.`,
+          why: 'Requested finding ID is missing from SQLite findings store.',
+          fix: 'List valid finding IDs with "karo findings" and retry.',
+        });
+      }
+
+      const assertions = input.assertions ?? targetFinding.assertions ?? [];
+      if (assertions.length === 0) {
+        throw new KaroError({
+          code: 'KARO_CONFIG_NO_ASSERTIONS',
+          errorClass: 'config',
+          what: `Finding '${input.findingId}' has no §7 assertions configured.`,
+          why: 'At least one required assertion and negative_control assertion are needed for assertion verification.',
+          fix: 'Attach assertions to the finding or use "karo verify <id> --confirm".',
+        });
+      }
+
+      const suite = await runAssertionSuite(
+        {
+          engine: this.engine,
+          ledger: this.ledger,
+          worktrees: this.worktrees,
+          approvalGate: this.approvalGate,
+        },
+        {
+          finding: targetFinding,
+          assertions,
+          accessMode: input.accessMode,
+          actor: input.actor ?? 'operator',
+          signal: input.signal,
+          dnsLookup: input.dnsLookup,
+          bypassSurvives: input.bypassSurvives,
+        }
+      );
+
+      const updated: FindingItem = {
+        ...targetFinding,
+        assertions,
+        verificationStatus: suite.statusAfter,
+        pocVerified: suite.passed,
+        testStatus: suite.passed ? 'passed' : suite.statusAfter === 'regression' ? 'failed' : targetFinding.testStatus,
+        lastAssertionSuite: suite,
+      };
+      this.findings[idx] = updated;
+      saveFindingsSqlite(this.repoRoot, this.findings);
+      return { finding: updated, suite };
+    });
+  }
+
+  /** Batch-verifies eligible open/patched findings with checkpoint persistence and 5-min budget. */
+  async verifyAllFindings(input: {
+    runId?: string;
+    resumeFromRunId?: string;
+    mode: 'baseline' | 'replay';
+    accessMode: AccessMode;
+    actor?: string;
+    signal?: AbortSignal;
+  }): Promise<{
+    runId: string;
+    total: number;
+    eligible: number;
+    skippedNoPoc: number;
+    verifiedCount: number;
+    failedCount: number;
+    blockedCount: number;
+    regressionCount: number;
+    inconclusive: boolean;
+    outcomes: VerifyFindingOutcome[];
+  }> {
+    const runId = input.runId ?? input.resumeFromRunId ?? `verify-${Date.now()}`;
+    const budget = createBudgetController({
+      timeoutMs: KARO_BUDGETS.VERIFY_ALL_TIMEOUT_MS,
+      parentSignal: input.signal,
+    });
+
+    const eligibleFindings = this.findings.filter((f) => Boolean(f.pocSpec));
+    const skippedNoPoc = this.findings.length - eligibleFindings.length;
+    let targetIds = eligibleFindings.map((f) => f.id);
+    const completedIds: string[] = [];
+
+    if (input.resumeFromRunId) {
+      const prior = loadRunCheckpoint(this.repoRoot, input.resumeFromRunId);
+      completedIds.push(...prior.completedIds);
+      const completedSet = new Set(completedIds);
+      targetIds = targetIds.filter((id) => !completedSet.has(id));
+    }
+
+    const pendingIds = [...targetIds];
+    const outcomes: VerifyFindingOutcome[] = [];
+    const createdAt = new Date().toISOString();
+    let inconclusive = false;
+
+    try {
+      for (const fid of targetIds) {
+        throwIfAborted(input.signal, 'verify-all');
+        if (budget.signal.aborted) {
+          inconclusive = true;
+          saveRunCheckpoint(this.repoRoot, {
+            schemaVersion: 2,
+            runId,
+            command: 'verify-all',
+            status: 'paused',
+            createdAt,
+            updatedAt: new Date().toISOString(),
+            totalItems: eligibleFindings.length,
+            completedIds,
+            pendingIds,
+            metadata: { mode: input.mode, timedOut: true },
+          });
+          break;
+        }
+
+        const outcome = await this.verifyFindingPatch({
+          findingId: fid,
+          mode: input.mode,
+          accessMode: input.accessMode,
+          actor: input.actor,
+          signal: budget.signal,
+        });
+        outcomes.push(outcome);
+        completedIds.push(fid);
+        const pIdx = pendingIds.indexOf(fid);
+        if (pIdx >= 0) pendingIds.splice(pIdx, 1);
+
+        saveRunCheckpoint(this.repoRoot, {
+          schemaVersion: 2,
+          runId,
+          command: 'verify-all',
+          status: pendingIds.length === 0 ? 'completed' : 'running',
+          createdAt,
+          updatedAt: new Date().toISOString(),
+          totalItems: eligibleFindings.length,
+          completedIds,
+          pendingIds,
+          metadata: { mode: input.mode },
+        });
+      }
+    } catch (err) {
+      saveRunCheckpoint(this.repoRoot, {
+        schemaVersion: 2,
+        runId,
+        command: 'verify-all',
+        status: 'cancelled',
+        createdAt,
+        updatedAt: new Date().toISOString(),
+        totalItems: eligibleFindings.length,
+        completedIds,
+        pendingIds,
+        metadata: { mode: input.mode },
+      });
+      this.ledger.append({
+        actor: input.actor ?? 'operator',
+        action: 'verify.batch.cancelled',
+        target: runId,
+        decision: 'info',
+        reason: err instanceof Error ? err.message : 'Batch verification cancelled.',
+      });
+      throw err;
+    } finally {
+      budget.dispose();
+    }
+
+    const verifiedCount = outcomes.filter((o) => o.ok && o.finding.verificationStatus === 'verified').length;
+    const regressionCount = outcomes.filter((o) => o.finding.verificationStatus === 'regression').length;
+    const blockedCount = outcomes.filter((o) => o.blocked).length;
+    const failedCount = outcomes.length - verifiedCount;
+
+    this.ledger.append({
+      actor: input.actor ?? 'operator',
+      action: 'verify.batch',
+      target: runId,
+      decision: regressionCount === 0 && !inconclusive ? 'allow' : 'info',
+      reason: `Batch verified ${verifiedCount}/${outcomes.length} finding(s) (regressions=${regressionCount}, blocked=${blockedCount}).`,
+    });
+
+    return {
+      runId,
+      total: this.findings.length,
+      eligible: eligibleFindings.length,
+      skippedNoPoc,
+      verifiedCount,
+      failedCount,
+      blockedCount,
+      regressionCount,
+      inconclusive,
+      outcomes,
+    };
+  }
+
+  /** Runs §8 ordered bypass enumeration against a patched finding. */
+  async runFixBypass(input: {
+    runId: string;
+    findingId: string;
+    vulnerableMatcher: AssertionMatcher;
+    coveredMatcher?: AssertionMatcher;
+    baselineFingerprint?: ServiceFingerprint;
+    maxVariants?: number;
+    dryRun?: boolean;
+    actor?: string;
+    signal?: AbortSignal;
+    dnsLookup?: DnsLookupFn;
+  }): Promise<BypassSweepReport> {
+    const idx = this.findings.findIndex((f) => f.id === input.findingId);
+    const targetFinding = this.findings[idx];
+    if (idx === -1 || !targetFinding) {
+      throw new KaroError({
+        code: 'KARO_CONFIG_FINDING_NOT_FOUND',
+        errorClass: 'config',
+        what: `Finding '${input.findingId}' was not found for bypass sweep.`,
+        why: 'No matching finding ID exists in SQLite findings store.',
+        fix: 'Inspect findings via "karo findings" before running "karo fix-bypass".',
+      });
+    }
+
+    const report = await runFixBypassSweep(
+      {
+        repoRoot: this.repoRoot,
+        engine: this.engine,
+        ledger: this.ledger,
+        logger: this.logger,
+      },
+      {
+        runId: input.runId,
+        finding: targetFinding,
+        vulnerableMatcher: input.vulnerableMatcher,
+        coveredMatcher: input.coveredMatcher,
+        baselineFingerprint: input.baselineFingerprint,
+        maxVariants: input.maxVariants,
+        dryRun: input.dryRun,
+        actor: input.actor,
+        signal: input.signal,
+        dnsLookup: input.dnsLookup,
+      }
+    );
+
+    if (!input.dryRun && report.verdict !== targetFinding.verificationStatus) {
+      this.findings[idx] = {
+        ...targetFinding,
+        verificationStatus: report.verdict,
+        pocVerified: report.verdict === 'verified',
+      };
+      saveFindingsSqlite(this.repoRoot, this.findings);
+    }
+    return report;
+  }
+
+  /** Emits a permanent §12 regression test for a verified finding with human-edit protection. */
+  generateRegressionForFinding(input: {
+    findingId: string;
+    secretRefEnvVar?: string;
+    baseUrlEnvVar?: string;
+    defaultBaseUrl?: string;
+    force?: boolean;
+    repeatCount?: number;
+  }): RegressionGenerationRecord {
+    const targetFinding = this.findings.find((f) => f.id === input.findingId);
+    if (!targetFinding) {
+      throw new KaroError({
+        code: 'KARO_CONFIG_FINDING_NOT_FOUND',
+        errorClass: 'config',
+        what: `Finding '${input.findingId}' was not found for regression generation.`,
+        why: 'No matching finding ID exists in SQLite findings store.',
+        fix: 'Verify the finding first via "karo verify <id> --confirm".',
+      });
+    }
+    return generateRegressionTest({
+      repoRoot: this.repoRoot,
+      finding: targetFinding,
+      ledger: this.ledger,
+      secretRefEnvVar: input.secretRefEnvVar,
+      baseUrlEnvVar: input.baseUrlEnvVar,
+      defaultBaseUrl: input.defaultBaseUrl,
+      force: input.force,
+      repeatCount: input.repeatCount,
     });
   }
 

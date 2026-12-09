@@ -370,3 +370,152 @@ export const RunCheckpointSchema = z.object({
   metadata: z.record(z.string(), z.unknown()).default({}),
 });
 export type RunCheckpoint = z.infer<typeof RunCheckpointSchema>;
+
+export const BypassTransformNameSchema = z.enum([
+  'version_swap',
+  'trailing_slash',
+  'case_toggle',
+  'matrix_param',
+  'path_encoding',
+  'duplicate_key',
+  'alternate_content_type',
+  'safe_method_swap',
+  'graphql_transform',
+  'bulk_sibling',
+]);
+export type BypassTransformName = z.infer<typeof BypassTransformNameSchema>;
+
+export const BypassClassSchema = z.enum([
+  'survives',
+  'covered',
+  'inconclusive',
+  'different_service',
+  'out_of_scope',
+]);
+export type BypassClass = z.infer<typeof BypassClassSchema>;
+
+export const BypassVariantRecordSchema = z.object({
+  id: z.string().min(1),
+  requestHash: z.string().length(64),
+  transformChain: z.array(BypassTransformNameSchema).min(1),
+  method: z.string().min(1),
+  rawPath: z.string().min(1),
+  url: z.string().min(1),
+  classification: BypassClassSchema,
+  statusCode: z.number().int().optional(),
+  reason: z.string().max(1000),
+  redirectChain: z.array(z.string()).default([]),
+  executedAt: z.string(),
+});
+export type BypassVariantRecord = z.infer<typeof BypassVariantRecordSchema>;
+
+export const BypassSweepReportSchema = z.object({
+  schemaVersion: z.literal(2),
+  runId: z.string().min(1),
+  findingId: z.string().min(1),
+  dryRun: z.boolean(),
+  maxVariants: z.number().int().min(1).max(40),
+  truncated: z.boolean(),
+  timedOut: z.boolean(),
+  survivesCount: z.number().int().nonnegative(),
+  coveredCount: z.number().int().nonnegative(),
+  inconclusiveCount: z.number().int().nonnegative(),
+  differentServiceCount: z.number().int().nonnegative(),
+  outOfScopeCount: z.number().int().nonnegative(),
+  verdict: VerificationStatusSchema,
+  variants: z.array(BypassVariantRecordSchema),
+  skipped: z.array(z.object({ transform: BypassTransformNameSchema, reason: z.string() })).default([]),
+  artifactPath: z.string().optional(),
+  executedAt: z.string(),
+});
+export type BypassSweepReport = z.infer<typeof BypassSweepReportSchema>;
+
+export const CacheDeceptionClassSchema = z.enum([
+  'cached',
+  'not_cached',
+  'deception_possible',
+  'deception_confirmed',
+]);
+export type CacheDeceptionClass = z.infer<typeof CacheDeceptionClassSchema>;
+
+export const CachePoisonClassSchema = z.enum([
+  'not_poisoned',
+  'reflection_unverifiable',
+  'poison_confirmed',
+]);
+export type CachePoisonClass = z.infer<typeof CachePoisonClassSchema>;
+
+export const CacheProbeItemSchema = z.object({
+  probeId: z.string().min(1),
+  kind: z.enum(['deception', 'poison']),
+  technique: z.string().min(1),
+  targetUrl: z.string().min(1),
+  classification: z.union([CacheDeceptionClassSchema, CachePoisonClassSchema]),
+  statusCode: z.number().int().optional(),
+  cacheHeaders: z.record(z.string(), z.string()).default({}),
+  reason: z.string().max(1000),
+  purgeGuidance: z.string().optional(),
+  ttlSeconds: z.number().nonnegative().optional(),
+});
+export type CacheProbeItem = z.infer<typeof CacheProbeItemSchema>;
+
+export const CacheProbeReportSchema = z.object({
+  schemaVersion: z.literal(2),
+  targetUrl: z.string().min(1),
+  probesExecuted: z.number().int().nonnegative(),
+  deceptionConfirmed: z.boolean(),
+  poisonConfirmed: z.boolean(),
+  items: z.array(CacheProbeItemSchema),
+  executedAt: z.string(),
+});
+export type CacheProbeReport = z.infer<typeof CacheProbeReportSchema>;
+
+export const SecretValidationStatusSchema = z.enum([
+  'live',
+  'dead',
+  'unverifiable',
+  'rate_limited',
+]);
+export type SecretValidationStatus = z.infer<typeof SecretValidationStatusSchema>;
+
+export const SecretValidationItemSchema = z.object({
+  findingId: z.string().min(1),
+  provider: z.string().min(1),
+  status: SecretValidationStatusSchema,
+  last4: z.string().max(8),
+  valueHash: z.string().length(64),
+  locations: z.array(z.string()),
+  blastRadius: z.string().max(1000),
+  statusCode: z.number().int().optional(),
+  probeHost: z.string().optional(),
+  reason: z.string().max(1000),
+  executedAt: z.string(),
+});
+export type SecretValidationItem = z.infer<typeof SecretValidationItemSchema>;
+
+export const SecretValidationReportSchema = z.object({
+  schemaVersion: z.literal(2),
+  runId: z.string().min(1),
+  totalCandidates: z.number().int().nonnegative(),
+  dedupedCount: z.number().int().nonnegative(),
+  liveCount: z.number().int().nonnegative(),
+  deadCount: z.number().int().nonnegative(),
+  unverifiableCount: z.number().int().nonnegative(),
+  rateLimitedCount: z.number().int().nonnegative(),
+  items: z.array(SecretValidationItemSchema),
+  executedAt: z.string(),
+});
+export type SecretValidationReport = z.infer<typeof SecretValidationReportSchema>;
+
+export const RegressionGenerationRecordSchema = z.object({
+  schemaVersion: z.literal(2),
+  findingId: z.string().min(1),
+  filePath: z.string().min(1),
+  fingerprint: z.string().length(64),
+  ledgerHash: z.string().length(64),
+  action: z.enum(['created', 'updated', 'unchanged', 'superseded', 'blocked_human_edit']),
+  supersededPath: z.string().optional(),
+  reason: z.string().max(1000),
+});
+export type RegressionGenerationRecord = z.infer<typeof RegressionGenerationRecordSchema>;
+

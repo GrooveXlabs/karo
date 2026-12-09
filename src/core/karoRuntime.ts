@@ -10,12 +10,21 @@ import {
   type AssertionSpec,
   type AssertionSuiteResult,
   type BypassSweepReport,
+  type CacheProbeReport,
   type EffortLevel,
   type FindingItem,
   type HeaderAuditReport,
   type RegressionGenerationRecord,
   type ScopeConfig,
+  type SecretValidationReport,
 } from '@shared/schemas';
+import type { SarifLog } from '@core/config/schemaContracts';
+import { runCacheProbe, type CacheFetchFn } from '@core/cache/cacheProbe';
+import { runChangedScan, type ChangedScanResult } from '@core/impact/changedScanner';
+import { evaluatePolicyGate, type GateEvaluationResult, type GatePolicyInput } from '@core/interop/gateEvaluator';
+import { exportFindingsToSarif, importSarifToFindings } from '@core/interop/sarifInterop';
+import type { SecretTransportFn } from '@core/secrets/providers';
+import { validateSecrets } from '@core/secrets/secretValidator';
 import {
   KARO_BUDGETS,
   createBudgetController,
@@ -724,6 +733,121 @@ export class KaroRuntime {
       force: input.force,
       repeatCount: input.repeatCount,
     });
+  }
+
+  /** Executes §9 bounded cache deception + cache poisoning probe against an authorized endpoint. */
+  async runCacheProbeUrl(input: {
+    runId?: string;
+    url: string;
+    canary?: string;
+    authHeader?: string;
+    maxProbesPerPath?: number;
+    actor?: string;
+    signal?: AbortSignal;
+    dnsLookup?: DnsLookupFn;
+    fetchFn?: CacheFetchFn;
+  }): Promise<CacheProbeReport> {
+    return runCacheProbe(
+      {
+        repoRoot: this.repoRoot,
+        engine: this.engine,
+        ledger: this.ledger,
+        logger: this.logger,
+      },
+      input
+    );
+  }
+
+  /** Runs §10 deduplicated secret validation with allowlisted provider checks or safe offline degradation. */
+  async validateWorkspaceSecrets(input: {
+    runId?: string;
+    additionalSources?: Array<{ location: string; content: string }>;
+    onlineValidate?: boolean;
+    transport?: SecretTransportFn;
+    actor?: string;
+    signal?: AbortSignal;
+  } = {}): Promise<SecretValidationReport> {
+    return validateSecrets(
+      {
+        repoRoot: this.repoRoot,
+        engine: this.engine,
+        ledger: this.ledger,
+        logger: this.logger,
+      },
+      {
+        runId: input.runId,
+        findings: this.findings,
+        additionalSources: input.additionalSources,
+        onlineValidate: input.onlineValidate,
+        transport: input.transport,
+        actor: input.actor,
+        signal: input.signal,
+      }
+    );
+  }
+
+  /** Runs §11 git-diff impact analysis (reverse importers, endpoints, targeted tests, strict coverage gap). */
+  runChangedImpactScan(input: {
+    runId?: string;
+    baseRef: string;
+    strict?: boolean;
+    actor?: string;
+    includeWorkingTree?: boolean;
+  }): ChangedScanResult {
+    return runChangedScan(
+      {
+        repoRoot: this.repoRoot,
+        ledger: this.ledger,
+        logger: this.logger,
+      },
+      input
+    );
+  }
+
+  /** Exports redacted findings into schema-validated SARIF 2.1.0 JSON (§13). */
+  exportSarif(opts: { baselineFindings?: FindingItem[] } = {}): SarifLog {
+    return exportFindingsToSarif({
+      findings: this.findings,
+      toolVersion: KARO_VERSION,
+      baselineFindings: opts.baselineFindings,
+    });
+  }
+
+  /** Imports SARIF 2.1.0 findings cleanly into the workspace SQLite findings store (§13). */
+  importSarif(rawSarif: unknown): FindingItem[] {
+    const imported = importSarifToFindings(rawSarif);
+    const saved: FindingItem[] = [];
+    for (const item of imported) {
+      saved.push(this.addFinding(item));
+    }
+    return saved;
+  }
+
+  /** Evaluates §13 CI/CD gate policy using the single exit-code table (0-5). */
+  evaluateGate(opts: Omit<GatePolicyInput, 'findings'> = {}): GateEvaluationResult {
+    const bypassReports = opts.bypassReports ?? this.loadPersistedReports<BypassSweepReport>('bypass');
+    const secretReports = opts.secretReports ?? this.loadPersistedReports<SecretValidationReport>('secrets');
+    return evaluatePolicyGate({
+      ...opts,
+      findings: this.findings,
+      bypassReports,
+      secretReports,
+    });
+  }
+
+  private loadPersistedReports<T>(subDir: 'bypass' | 'secrets'): T[] {
+    const dir = path.join(this.repoRoot, '.karo', subDir);
+    if (!fs.existsSync(dir)) return [];
+    const out: T[] = [];
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        out.push(JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as T);
+      } catch {
+        // Ignore corrupt artifact in best-effort gate inspection
+      }
+    }
+    return out;
   }
 
   /** Transitions open findings tied to a worktree slug to 'patched' when real git diff exists. */

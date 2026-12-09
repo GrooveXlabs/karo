@@ -492,6 +492,13 @@ export async function runFixBypassSweep(
   };
 
   report.artifactPath = writeBypassArtifact(deps.repoRoot, input.runId, report);
+  deps.ledger.append({
+    actor,
+    action: 'fix_bypass.sweep',
+    target: input.finding.id,
+    decision: survivesCount > 0 ? 'info' : 'allow',
+    reason: `runId=${input.runId} dryRun=${dryRun} survives=${survivesCount} covered=${coveredCount} verdict=${verdict}`,
+  });
   saveRunCheckpoint(deps.repoRoot, {
     schemaVersion: 2,
     runId: input.runId,

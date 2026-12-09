@@ -484,6 +484,33 @@ Trust: signatures prove internal consistency and tamper-evidence after export. T
 to an engagement identity, verify .karo/keys/evidence.pub and .karo/keys/evidence.pqc.pub out of band.
 `;
 
+function collectLedgerAnchoredArtifacts(
+  dir: string,
+  repoRoot: string,
+  subDir: 'bypass' | 'cache' | 'secrets' | 'impact',
+  ledgerBlob: string,
+  record: (relPath: string, kind: string) => void
+): void {
+  const srcRoot = path.join(repoRoot, '.karo', subDir);
+  if (!fs.existsSync(srcRoot)) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(srcRoot, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const destRoot = path.join(dir, subDir);
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isFile() || !/^[a-zA-Z0-9._-]+\.json$/.test(entry.name)) continue;
+    const runStem = entry.name.replace(/\.json$/, '');
+    if (!ledgerBlob.includes(runStem)) continue;
+    fs.mkdirSync(destRoot, { recursive: true });
+    const body = safeReadFile(path.join(srcRoot, entry.name));
+    fs.writeFileSync(path.join(destRoot, entry.name), body);
+    record(`${subDir}/${entry.name}`, subDir);
+  }
+}
+
 export async function createEvidenceBundle(
   repoRoot: string,
   opts: CreateEvidenceOptions
@@ -618,6 +645,12 @@ export async function createEvidenceBundle(
       exitCode: typeof command.exitCode === 'number' ? command.exitCode : undefined,
       records: typeof command.recordCount === 'number' ? command.recordCount : undefined,
     });
+  }
+
+  // Ledger-anchored v0.2.0 artifacts (bypass sweeps, cache probes, secret validations, changed-impact reports).
+  const ledgerRawText = fs.existsSync(opts.ledgerPath) ? fs.readFileSync(opts.ledgerPath, 'utf8') : '';
+  for (const kindDir of ['bypass', 'cache', 'secrets', 'impact'] as const) {
+    collectLedgerAnchoredArtifacts(dir, repoRoot, kindDir, ledgerRawText, record);
   }
 
   const bySeverity: Record<string, number> = {};

@@ -5,14 +5,18 @@
   "private": true,
   "license": "Apache-2.0",
   "author": "BhaaratXa Technologies Private Limited",
-  "homepage": "https://www.bhaaratxa.com",
+  "homepage": "https://github.com/GrooveXlabs/karo",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GrooveXlabs/karo.git"
+  },
   "type": "module",
   "main": "./out/main/index.js",
   "bin": {
     "karo": "./out/cli/index.js"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.0.0"
   },
   "scripts": {
     "dev": "electron-vite dev",

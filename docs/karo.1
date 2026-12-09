@@ -1,0 +1,56 @@
+.TH KARO 1 "December 2026" "karo 0.2.0" "User Commands"
+.SH NAME
+karo \- autonomous AppSec, scope-locked browser & patch verification studio
+.SH SYNOPSIS
+.B karo
+.I command
+.RI [ arguments ]
+.RI [ options ]
+.SH DESCRIPTION
+.B karo
+verifies security fixes deterministically in isolated Git worktrees, sweeps HTTP/auth/header bypass vectors, probes cache deception/poisoning, validates exposed credentials safely, maps git-diff impact, exports SARIF 2.1.0, and seals hybrid Ed25519 + NIST ML-DSA-65 evidence bundles.
+.SH CORE COMMANDS
+.TP
+.B scan .
+Run a zero-config offline security audit (PQC + secret detection + optional \fB\-\-changed\fR impact map).
+.TP
+.B init
+Initialize \fI.karo/karo.scope.json\fR interactively (up to 5 prompts) or with \fB\-\-yes\fR.
+.TP
+.B doctor
+Diagnose Node runtime, FIPS 204 ML-DSA-65, SQLite WAL, SecretRefs, proxy bind, and optional fixture reachability.
+.TP
+.B explain \fIfinding-id\fR
+Display why a finding fired, matcher evidence, redacted request transcript, manual repro, and remediation steps.
+.TP
+.B verify \fIfinding-id\fR \fB\-\-confirm\fR
+Execute deterministic assertions against a candidate fix or baseline.
+.TP
+.B fix-bypass \fIfinding-id\fR \fB\-\-confirm\fR
+Execute 10 ordered HTTP bypass transform classes against a patched target.
+.TP
+.B gate
+Evaluate CI/CD threshold and verification regression policy, exiting 0\-5.
+.SH EXIT CODES
+.TP
+.B 0
+Clean / policy gate passed.
+.TP
+.B 1
+Threshold violation (open findings, live secrets, or strict coverage gap).
+.TP
+.B 2
+Configuration, tool, or network error.
+.TP
+.B 3
+Verification regression or surviving bypass variant.
+.TP
+.B 4
+Authorized scope violation blocked by ScopeEngine.
+.TP
+.B 5
+Run cancelled by operator kill switch or AbortSignal.
+.SH SEE ALSO
+.BR ARCHITECTURE.md ,
+.BR GLOSSARY.md ,
+.BR SECURITY.md

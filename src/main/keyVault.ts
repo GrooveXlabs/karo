@@ -4,7 +4,7 @@ import path from 'node:path';
 
 const SECRET_REF_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$/;
 
-/** Write-only DPAPI-backed credential store for API keys and vault-sourced browser secrets; plaintext never returns to renderer or model. */
+/** Write-only OS safeStorage (Windows DPAPI / macOS Keychain / Linux libsecret) credential store; plaintext never returns to renderer or model. */
 export class KeyVault {
   private readonly vaultFile: string;
   private readonly secretsFile: string;
@@ -17,6 +17,13 @@ export class KeyVault {
   hasKey(): boolean {
     if (process.env.AIROUTER_API_KEY) return true;
     return fs.existsSync(this.vaultFile);
+  }
+
+  getCredentialStorageStatus(): { platform: NodeJS.Platform; available: boolean } {
+    return {
+      platform: process.platform,
+      available: safeStorage.isEncryptionAvailable(),
+    };
   }
 
   setKey(apiKey: string): boolean {

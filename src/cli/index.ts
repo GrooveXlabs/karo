@@ -1,13 +1,34 @@
+import fs from 'node:fs';
 import path from 'node:path';
+import {
+  buildExplainReport,
+  buildStatusSnapshot,
+  buildWizardPlan,
+  collectRepoSourcesForSecretScan,
+  formatExplainHuman,
+  formatHelpOutput,
+  formatPorcelainFindings,
+  formatPreEgressBanner,
+  generateCompletions,
+  promptInitOptionsInteractive,
+  renderErrorOutput,
+  resolveDisplayOptions,
+  SUPPORTED_SHELLS,
+  type SupportedShell,
+} from './ux';
 import { KARO_MODELS } from '@shared/ipc';
-import type { AccessMode, EffortLevel } from '@shared/schemas';
+import type { AccessMode, EffortLevel, FindingItem } from '@shared/schemas';
+import { migrateWorkspaceConfig } from '@core/config/configMigration';
+import { loadRunCheckpoint } from '@core/execution/runCheckpoint';
+import { MESSAGE_CATALOG, formatMessage } from '@core/i18n/catalog';
 import { KaroRuntime, loadOrCreateScope } from '@core/karoRuntime';
 import { createEvidenceBundle, verifyEvidenceBundle } from '@core/evidence/evidenceBundle';
 import type { OcrProviderMode } from '@core/ocr/documentOcr';
 import { runDoctorCheck, scaffoldShowcaseWorkspace } from '@core/demo/showcaseDemo';
 import { NUCLEI_SEVERITIES, isScannerId, type NucleiSeverity } from '@core/scanners/scannerPresets';
 import { probeScannerVersion, resolveScannerBinary } from '@core/scanners/scannerRunner';
-import { KARO_VERSION } from '@shared/version';
+import { EXIT_CODES, KaroError } from '@errors/codes';
+import { KARO_VERSION, formatVersionString, getVersionInfo } from '@shared/version';
 
 function getFlagValues(args: string[], flag: string): string[] {
   const out: string[] = [];
@@ -31,57 +52,187 @@ function getIntFlag(args: string[], flag: string): number | undefined {
   return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
-function printUsage(): void {
-  console.log(`karo — Autonomous AppSec & Patch Verification CLI (v${KARO_VERSION})
+function printTrustBannerIfHuman(rt: KaroRuntime, display: ReturnType<typeof resolveDisplayOptions>): void {
+  if (display.mode === 'human' && !display.quiet) {
+    console.error(formatPreEgressBanner(rt.getScope()));
+  }
+}
 
-Usage:
-  karo init [--repo <dir>] [--target <hostOrCidr>]... [--deny <hostOrCidr>]... [--allow-private]
-  karo scope show [--repo <dir>]
-  karo scope check <urlOrTarget> [--repo <dir>]
-  karo scope scanners [--mode off|presets] [--httpx <abs.exe>] [--nuclei <abs.exe>] [--ffuf <abs.exe>] [--nmap <abs.exe>]
-                      [--semgrep <abs.exe>] [--gitleaks <abs.exe>] [--osv <abs.exe>]
-                      [--templates <absDir>] [--wordlists <absDir>] [--semgrep-rules <absDir>] [--repo <dir>]
-  karo scan <httpx|nuclei|ffuf|nmap|semgrep|gitleaks|osv> <targetOrPath> [--target <target>]... [--rate <1-30>]
-             [--timeout <5-60>] [--severity info,low,medium,high,critical] [--wordlist <name>] [--ports <ports>] --confirm [--repo <dir>]
-  karo verify <finding-id> [--mode baseline|replay] [--worktree <slug>] [--access-mode read-only|workspace|full]
-              [--confirm] [--json] [--repo <dir>]  (exits: 0=verified, 1=error/failed check, 2=blocked/regression)
-  karo audit pqc [httpsUrl] [--repo <dir>]
-  karo ocr ingest <file> [--provider local-text|unlimited-ocr|ollama-glm-ocr|cloud-vlm] [--endpoint <httpUrl>]
-                  [--model <slug>] [--cloud-opt-in] [--repo <dir>]
-  karo doctor [--repo <dir>]
-  karo demo [--out <dir>]
-  karo headers <url> [--repo <dir>]
-  karo ledger verify [--repo <dir>]
-  karo findings [--repo <dir>]
-  karo worktree create <slug> [--repo <dir>]
-  karo worktree diff <slug> [--repo <dir>]
-  karo worktree discard <slug> [--repo <dir>]
-  karo evidence export [--out <dir>] [--repo <dir>]
-  karo evidence verify <bundleDir> [--expect-key <hexPubKey>] [--expect-pqc-key <hexSha256>] [--require-pqc]
-  karo run "<prompt>" [--mode read-only|workspace|full] [--model <slug>] [--effort low|medium|high] [--repo <dir>]
-`);
+function makeConfirmRequiredError(command: string, retryCommand: string): KaroError {
+  const tpl = MESSAGE_CATALOG.errors.missingConfirm;
+  return new KaroError({
+    code: 'KARO_CONFIG_CONFIRM_REQUIRED',
+    errorClass: 'config',
+    what: formatMessage(tpl.what, { command }),
+    why: formatMessage(tpl.why, { command }),
+    fix: formatMessage(tpl.fix, { retryCommand }),
+  });
+}
+
+function makeMissingArgError(command: string): KaroError {
+  const tpl = MESSAGE_CATALOG.errors.missingCommandArg;
+  return new KaroError({
+    code: 'KARO_CONFIG_MISSING_ARG',
+    errorClass: 'config',
+    what: formatMessage(tpl.what, { command }),
+    why: formatMessage(tpl.why, { command }),
+    fix: formatMessage(tpl.fix, { command }),
+  });
+}
+
+async function runZeroConfigWorkspaceScan(
+  rt: KaroRuntime,
+  argv: string[],
+  display: ReturnType<typeof resolveDisplayOptions>
+): Promise<void> {
+  const hadConfig = fs.existsSync(path.join(rt.getRepoRoot(), '.karo', 'karo.scope.json'));
+  if (!hadConfig && display.mode === 'human' && !display.quiet) {
+    console.error(MESSAGE_CATALOG.cli.zeroConfigNotice);
+  }
+  printTrustBannerIfHuman(rt, display);
+
+  const pqc = await rt.runPqcAudit();
+  const sources = collectRepoSourcesForSecretScan(rt.getRepoRoot());
+  const secretReport = await rt.validateWorkspaceSecrets({
+    runId: `scan-secrets-${Date.now()}`,
+    additionalSources: sources,
+    onlineValidate: false,
+  });
+
+  for (const item of secretReport.items) {
+    rt.addFinding({
+      id: item.findingId,
+      severity: item.provider === 'postgres_uri' || item.provider === 'stripe_key' ? 'HIGH' : 'MED',
+      title: `Exposed ${item.provider} credential (${item.last4})`,
+      target: item.locations[0] ?? rt.getRepoRoot(),
+      description: `${item.blastRadius} Status=${item.status} (hash=${item.valueHash.slice(0, 12)})`,
+      pocCommand: `karo explain ${item.findingId}`,
+      pocVerified: false,
+      testStatus: 'pending',
+      verificationStatus: 'open',
+      verificationHistory: [],
+    });
+  }
+
+  const changedRef = getFlag(argv, '--changed');
+  const strict = argv.includes('--strict');
+  const impact = changedRef
+    ? rt.runChangedImpactScan({ baseRef: changedRef, strict })
+    : undefined;
+
+  const allFindings = rt.getFindings();
+  if (display.mode === 'sarif') {
+    console.log(JSON.stringify(rt.exportSarif(), null, 2));
+  } else if (display.mode === 'json') {
+    console.log(
+      JSON.stringify(
+        {
+          schemaVersion: 2,
+          karoVersion: KARO_VERSION,
+          repoRoot: rt.getRepoRoot(),
+          pqcFilesScanned: pqc.repoFilesScanned,
+          pqcFindingsCount: pqc.findings.length,
+          secretsDetected: secretReport.dedupedCount,
+          findingsTotal: allFindings.length,
+          findings: allFindings,
+          impact: impact ?? null,
+        },
+        null,
+        2
+      )
+    );
+  } else if (display.mode === 'porcelain') {
+    console.log(formatPorcelainFindings(allFindings));
+  } else if (!display.quiet) {
+    const firstId = allFindings[0]?.id ?? '<finding-id>';
+    console.log(`Scanned ${pqc.repoFilesScanned} file(s), detected ${secretReport.dedupedCount} secret candidate(s), total findings=${allFindings.length}.`);
+    if (impact) {
+      console.log(`Changed impact (${impact.baseRef}): status=${impact.status}, importers=${impact.importers.length}, targetedTests=${impact.targetedTests.length}.`);
+    }
+    console.log(`Next: ${allFindings.length > 0 ? `karo explain ${firstId}` : 'karo doctor'}`);
+  }
+
+  if (impact && impact.coverageGap) {
+    process.exitCode = EXIT_CODES.OVER_THRESHOLD;
+  }
 }
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
+  const display = resolveDisplayOptions(argv);
   const cmd = argv[0];
-  if (!cmd || cmd === '--help' || cmd === '-h') {
-    printUsage();
+
+  if (cmd === '--version' || cmd === '-V') {
+    if (display.mode === 'json') {
+      console.log(JSON.stringify(getVersionInfo(), null, 2));
+    } else {
+      console.log(formatVersionString());
+    }
+    return;
+  }
+
+  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+    console.log(formatHelpOutput({ advanced: display.advanced }));
     return;
   }
 
   const repoRoot = path.resolve(getFlag(argv, '--repo') ?? process.cwd());
 
+  if (cmd === 'completions') {
+    const shellRaw = argv[1] as SupportedShell | undefined;
+    if (!shellRaw || !SUPPORTED_SHELLS.includes(shellRaw)) {
+      throw new KaroError({
+        code: 'KARO_CONFIG_INVALID_SHELL',
+        errorClass: 'config',
+        what: `Unsupported or missing shell name '${shellRaw ?? ''}'.`,
+        why: `Supported completion targets are: ${SUPPORTED_SHELLS.join(', ')}.`,
+        fix: 'Run "karo completions pwsh" or "karo completions bash".',
+      });
+    }
+    console.log(generateCompletions(shellRaw));
+    return;
+  }
+
   if (cmd === 'init') {
-    const allowedTargets = getFlagValues(argv, '--target');
-    const deniedTargets = getFlagValues(argv, '--deny');
-    const allowPrivateNetwork = argv.includes('--allow-private');
+    let engagementName = getFlag(argv, '--name') ?? path.basename(repoRoot);
+    let allowedTargets = getFlagValues(argv, '--target');
+    let deniedTargets = getFlagValues(argv, '--deny');
+    let allowPrivateNetwork = argv.includes('--allow-private');
+    let scannerMode: 'off' | 'presets' = 'off';
+
+    const skipInteractive =
+      argv.includes('--yes') ||
+      argv.includes('-y') ||
+      argv.includes('--non-interactive') ||
+      allowedTargets.length > 0 ||
+      !display.isTty ||
+      display.mode !== 'human';
+
+    if (!skipInteractive) {
+      const answered = await promptInitOptionsInteractive({
+        engagementName,
+        allowedTargets,
+        deniedTargets,
+        allowPrivateNetwork,
+        scannerMode,
+      });
+      engagementName = answered.engagementName;
+      allowedTargets = answered.allowedTargets;
+      deniedTargets = answered.deniedTargets;
+      allowPrivateNetwork = answered.allowPrivateNetwork;
+      scannerMode = answered.scannerMode;
+    }
+
     const scope = loadOrCreateScope(repoRoot, {
+      engagementName,
       allowedTargets,
       deniedTargets,
       allowPrivateNetwork,
     });
     const rt = new KaroRuntime(repoRoot);
+    if (scannerMode !== scope.scannerMode) {
+      rt.updateScope({ scannerMode });
+    }
     rt.getLedger().append({
       actor: 'cli',
       action: 'engagement.init',
@@ -89,11 +240,97 @@ async function main(): Promise<void> {
       decision: 'info',
       reason: `Initialized engagement '${scope.engagementName}'.`,
     });
-    console.log(JSON.stringify(scope, null, 2));
+    if (display.mode === 'json') {
+      console.log(JSON.stringify(scope, null, 2));
+    } else if (!display.quiet) {
+      console.log(`Initialized Karo v${KARO_VERSION} scope at ${path.join(repoRoot, '.karo', 'karo.scope.json')}`);
+      console.log(`Next: karo scan . --repo ${repoRoot}`);
+    }
     return;
   }
 
   const rt = new KaroRuntime(repoRoot);
+
+  if (cmd === 'status') {
+    const snap = buildStatusSnapshot(rt);
+    console.log(JSON.stringify(snap, null, 2));
+    return;
+  }
+
+  if (cmd === 'migrate') {
+    const migrated = migrateWorkspaceConfig(repoRoot);
+    console.log(JSON.stringify(migrated, null, 2));
+    return;
+  }
+
+  if (cmd === 'resume') {
+    const runId = argv[1];
+    if (!runId || runId.startsWith('--')) {
+      throw makeMissingArgError('resume');
+    }
+    const checkpoint = loadRunCheckpoint(repoRoot, runId);
+    console.log(JSON.stringify(checkpoint, null, 2));
+    return;
+  }
+
+  if (cmd === 'wizard') {
+    const rawJourney = getFlag(argv, '--journey') ?? 'scan';
+    const journey =
+      rawJourney === 'verify' || rawJourney === 'gate' ? rawJourney : 'scan';
+    const plan = buildWizardPlan(journey);
+    if (display.mode === 'json') {
+      console.log(JSON.stringify(plan, null, 2));
+      return;
+    }
+    console.log(MESSAGE_CATALOG.cli.wizardIntro);
+    console.log(`Journey: ${plan.journey}`);
+    for (let i = 0; i < plan.steps.length; i++) {
+      const s = plan.steps[i]!;
+      console.log(`\nStep ${i + 1}: ${s.step}`);
+      console.log(`  Why: ${s.why}`);
+      console.log(`  Run: ${s.command}`);
+    }
+    if (argv.includes('--yes') && journey === 'scan') {
+      console.log('');
+      await runZeroConfigWorkspaceScan(rt, argv, display);
+    } else {
+      console.log(`\nNext: ${plan.nextCommand}`);
+    }
+    return;
+  }
+
+  if (cmd === 'explain') {
+    const findingId = argv[1];
+    if (!findingId || findingId.startsWith('--')) {
+      throw makeMissingArgError('explain');
+    }
+    const report = buildExplainReport(rt, findingId);
+    if (display.mode === 'json') {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatExplainHuman(report));
+    }
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    const fixtureUrl = getFlag(argv, '--fixture-url');
+    const diag = await runDoctorCheck(rt.getScope(), { fixtureUrl });
+    if (display.mode === 'json') {
+      console.log(JSON.stringify(diag, null, 2));
+    } else {
+      const hasFail = diag.capabilities.diagnostics.some((d) => d.status === 'fail');
+      console.log(hasFail ? MESSAGE_CATALOG.cli.doctorHasIssues : MESSAGE_CATALOG.cli.doctorOk);
+      for (const item of diag.capabilities.diagnostics) {
+        console.log(`[${item.status.toUpperCase()}] ${item.id}: ${item.summary}`);
+        if (item.fix) console.log(`  Fix: ${item.fix}`);
+      }
+      if (!fixtureUrl) {
+        console.log('Next: karo scan .');
+      }
+    }
+    return;
+  }
 
   if (cmd === 'scope') {
     const sub = argv[1];
@@ -112,15 +349,19 @@ async function main(): Promise<void> {
         reason: decision.reason,
       });
       console.log(JSON.stringify(decision, null, 2));
-      if (!decision.allowed) process.exitCode = 2;
+      if (!decision.allowed) process.exitCode = EXIT_CODES.SCOPE_VIOLATION;
       return;
     }
     if (sub === 'scanners') {
       const mode = getFlag(argv, '--mode');
       if (mode !== undefined && mode !== 'off' && mode !== 'presets') {
-        console.error("[karo] --mode must be 'off' or 'presets'.");
-        process.exitCode = 1;
-        return;
+        throw new KaroError({
+          code: 'KARO_CONFIG_INVALID_SCANNER_MODE',
+          errorClass: 'config',
+          what: `Invalid scanner mode '${mode}'.`,
+          why: 'Allowed scanner modes are "off" and "presets".',
+          fix: 'Re-run with "--mode off" or "--mode presets".',
+        });
       }
       const current = rt.getScope();
       const binaries = { ...current.scannerBinaries };
@@ -137,36 +378,44 @@ async function main(): Promise<void> {
         const value = getFlag(argv, flag);
         if (value === undefined) continue;
         if (!path.isAbsolute(value)) {
-          console.error(`[karo] ${flag} must be an absolute path (PATH lookup is rejected to avoid binary collisions).`);
-          process.exitCode = 1;
-          return;
+          throw new KaroError({
+            code: 'KARO_CONFIG_RELATIVE_BINARY',
+            errorClass: 'config',
+            what: `Scanner flag ${flag} rejected relative path '${value}'.`,
+            why: 'PATH lookups are prohibited to prevent binary hijacking.',
+            fix: `Specify an absolute executable path cleanly: karo scope scanners ${flag} <absPath>`,
+          });
         }
         const probed = resolveScannerBinary(key, value);
         if (!probed.ok) {
-          console.error(`[karo] ${flag} rejected: ${probed.reason}`);
-          process.exitCode = 1;
-          return;
+          throw new KaroError({
+            code: 'KARO_TOOL_SCANNER_INVALID',
+            errorClass: 'tool',
+            what: `Scanner flag ${flag} failed binary validation.`,
+            why: probed.reason,
+            fix: 'Check file existence and permissions, then retry.',
+          });
         }
         binaries[key] = probed.binary.path;
         changed = true;
       }
       const templates = getFlag(argv, '--templates');
-      if (templates !== undefined && !path.isAbsolute(templates)) {
-        console.error('[karo] --templates must be an absolute path to a local nuclei templates directory.');
-        process.exitCode = 1;
-        return;
-      }
       const wordlists = getFlag(argv, '--wordlists');
-      if (wordlists !== undefined && !path.isAbsolute(wordlists)) {
-        console.error('[karo] --wordlists must be an absolute path to a local ffuf wordlists directory.');
-        process.exitCode = 1;
-        return;
-      }
       const semgrepRules = getFlag(argv, '--semgrep-rules');
-      if (semgrepRules !== undefined && !path.isAbsolute(semgrepRules)) {
-        console.error('[karo] --semgrep-rules must be an absolute path to a local Semgrep rules directory.');
-        process.exitCode = 1;
-        return;
+      for (const [label, dirVal] of [
+        ['--templates', templates],
+        ['--wordlists', wordlists],
+        ['--semgrep-rules', semgrepRules],
+      ] as const) {
+        if (dirVal !== undefined && !path.isAbsolute(dirVal)) {
+          throw new KaroError({
+            code: 'KARO_CONFIG_RELATIVE_DIR',
+            errorClass: 'config',
+            what: `${label} requires an absolute directory path.`,
+            why: `Received relative path '${dirVal}'.`,
+            fix: `Pass an absolute local directory path to ${label}.`,
+          });
+        }
       }
       rt.updateScope({
         ...(mode !== undefined ? { scannerMode: mode } : {}),
@@ -197,8 +446,228 @@ async function main(): Promise<void> {
       );
       return;
     }
-    printUsage();
-    process.exitCode = 1;
+    throw makeMissingArgError('scope');
+  }
+
+  if (cmd === 'scan') {
+    const second = argv[1];
+    const changedRef = getFlag(argv, '--changed');
+    if (second === '.' || (!second && changedRef) || (second?.startsWith('--') && changedRef)) {
+      await runZeroConfigWorkspaceScan(rt, argv, display);
+      return;
+    }
+
+    const scanner = second;
+    if (!isScannerId(scanner)) {
+      if (second === undefined) {
+        await runZeroConfigWorkspaceScan(rt, argv, display);
+        return;
+      }
+      throw new KaroError({
+        code: 'KARO_CONFIG_UNKNOWN_SCANNER',
+        errorClass: 'config',
+        what: `Unknown scanner preset or target '${scanner}'.`,
+        why: 'Supported presets are httpx, nuclei, ffuf, nmap, semgrep, gitleaks, osv (or "karo scan .").',
+        fix: 'Run "karo scan ." for zero-config workspace audit, or "karo scan --help" for scanner presets.',
+      });
+    }
+    const positional = argv[2] && !argv[2].startsWith('--') ? [argv[2]] : [];
+    const targets = [...positional, ...getFlagValues(argv, '--target')];
+    if (targets.length === 0 || targets.length > 20) {
+      throw makeMissingArgError('scan');
+    }
+    const rateRaw = getFlag(argv, '--rate');
+    const rateLimit = getIntFlag(argv, '--rate');
+    if (rateRaw !== undefined && rateLimit === undefined) {
+      throw makeMissingArgError('scan --rate');
+    }
+    const timeoutRaw = getFlag(argv, '--timeout');
+    const timeoutSec = getIntFlag(argv, '--timeout');
+    if (timeoutRaw !== undefined && timeoutSec === undefined) {
+      throw makeMissingArgError('scan --timeout');
+    }
+
+    let severities: NucleiSeverity[] | undefined;
+    const severityRaw = getFlag(argv, '--severity');
+    if (severityRaw !== undefined) {
+      const parts = severityRaw.split(',').map((part) => part.trim().toLowerCase()).filter(Boolean);
+      const invalid = parts.filter((part) => !(NUCLEI_SEVERITIES as readonly string[]).includes(part));
+      if (invalid.length > 0 || parts.length === 0) {
+        throw new KaroError({
+          code: 'KARO_CONFIG_INVALID_SEVERITY',
+          errorClass: 'config',
+          what: `Invalid severity value(s): ${invalid.join(', ') || '(empty)'}.`,
+          why: `Allowed values are: ${NUCLEI_SEVERITIES.join(', ')}.`,
+          fix: 'Specify comma-separated valid severities such as "--severity high,critical".',
+        });
+      }
+      severities = [...new Set(parts)] as NucleiSeverity[];
+    }
+
+    if (!argv.includes('--confirm')) {
+      throw makeConfirmRequiredError(`scan ${scanner}`, `karo scan ${scanner} ${targets[0]} --confirm`);
+    }
+
+    printTrustBannerIfHuman(rt, display);
+    const gate = rt.getApprovalGate();
+    gate.setResponder(async (prompt) => {
+      if (prompt.actionClass !== 'scan' || prompt.riskClass !== 'scan') {
+        return { requestId: prompt.id, approved: false };
+      }
+      return { requestId: prompt.id, approved: true };
+    });
+    const wordlist = getFlag(argv, '--wordlist');
+    const ports = getFlag(argv, '--ports');
+    try {
+      const outcome = await rt.runScopedScanner({ scanner, targets, rateLimit, timeoutSec, severities, wordlist, ports });
+      console.log(outcome.output);
+      if (!outcome.ok) process.exitCode = outcome.blocked ? EXIT_CODES.SCOPE_VIOLATION : EXIT_CODES.OPERATIONAL_ERROR;
+    } finally {
+      gate.setResponder(undefined);
+    }
+    return;
+  }
+
+  if (cmd === 'fix-bypass') {
+    const findingId = argv[1];
+    if (!findingId || findingId.startsWith('--')) {
+      throw makeMissingArgError('fix-bypass');
+    }
+    const dryRun = argv.includes('--dry-run');
+    if (!dryRun && !argv.includes('--confirm')) {
+      throw makeConfirmRequiredError('fix-bypass', `karo fix-bypass ${findingId} --confirm`);
+    }
+    if (!dryRun) printTrustBannerIfHuman(rt, display);
+    const maxVariants = getIntFlag(argv, '--max-variants');
+    const expectedStatus = getIntFlag(argv, '--expect-vulnerable-status') ?? 200;
+    const bodyIncludes = getFlag(argv, '--expect-vulnerable-body');
+    const coveredStatus = getIntFlag(argv, '--expect-covered-status') ?? 403;
+    const report = await rt.runFixBypass({
+      runId: `bypass-${Date.now()}`,
+      findingId,
+      dryRun,
+      maxVariants,
+      vulnerableMatcher: { status: expectedStatus, ...(bodyIncludes ? { bodyIncludes } : {}) },
+      coveredMatcher: { status: coveredStatus },
+      actor: 'cli',
+    });
+    console.log(JSON.stringify(report, null, 2));
+    if (report.survivesCount > 0) {
+      process.exitCode = EXIT_CODES.VERIFICATION_REGRESSION;
+    }
+    return;
+  }
+
+  if (cmd === 'cache-probe') {
+    const url = getFlag(argv, '--url') ?? (argv[1] && !argv[1].startsWith('--') ? argv[1] : undefined);
+    if (!url) {
+      throw makeMissingArgError('cache-probe');
+    }
+    if (!argv.includes('--confirm')) {
+      throw makeConfirmRequiredError('cache-probe', `karo cache-probe --url ${url} --confirm`);
+    }
+    printTrustBannerIfHuman(rt, display);
+    const authEnv = getFlag(argv, '--auth-header-env');
+    const authHeader = authEnv ? process.env[authEnv] : undefined;
+    const rep = await rt.runCacheProbeUrl({
+      runId: `cache-${Date.now()}`,
+      url,
+      canary: getFlag(argv, '--canary'),
+      authHeader,
+      actor: 'cli',
+    });
+    console.log(JSON.stringify(rep, null, 2));
+    if (rep.deceptionConfirmed || rep.poisonConfirmed) {
+      process.exitCode = EXIT_CODES.OVER_THRESHOLD;
+    }
+    return;
+  }
+
+  if (cmd === 'secrets' && argv[1] === 'validate') {
+    const online = argv.includes('--online');
+    if (online && !argv.includes('--confirm')) {
+      throw makeConfirmRequiredError('secrets validate --online', 'karo secrets validate --online --confirm');
+    }
+    if (online) printTrustBannerIfHuman(rt, display);
+    const sources = collectRepoSourcesForSecretScan(repoRoot);
+    const report = await rt.validateWorkspaceSecrets({
+      runId: `secrets-${Date.now()}`,
+      additionalSources: sources,
+      onlineValidate: online,
+      actor: 'cli',
+    });
+    console.log(JSON.stringify(report, null, 2));
+    if (report.liveCount > 0) {
+      process.exitCode = EXIT_CODES.OVER_THRESHOLD;
+    }
+    return;
+  }
+
+  if (cmd === 'sarif') {
+    const sub = argv[1];
+    if (sub === 'export') {
+      const log = rt.exportSarif();
+      const outFile = getFlag(argv, '--out');
+      if (outFile) {
+        fs.writeFileSync(path.resolve(outFile), JSON.stringify(log, null, 2), 'utf8');
+      } else {
+        console.log(JSON.stringify(log, null, 2));
+      }
+      return;
+    }
+    if (sub === 'import' && argv[2]) {
+      const raw = JSON.parse(fs.readFileSync(path.resolve(argv[2]), 'utf8')) as unknown;
+      const imported = rt.importSarif(raw);
+      console.log(JSON.stringify({ importedCount: imported.length, findings: imported }, null, 2));
+      return;
+    }
+    throw makeMissingArgError('sarif');
+  }
+
+  if (cmd === 'regression' && argv[1] === 'generate') {
+    const findingId = argv[2];
+    if (!findingId || findingId.startsWith('--')) {
+      throw makeMissingArgError('regression generate');
+    }
+    const rec = rt.generateRegressionForFinding({
+      findingId,
+      secretRefEnvVar: getFlag(argv, '--secret-ref-env'),
+      force: argv.includes('--force'),
+    });
+    console.log(JSON.stringify(rec, null, 2));
+    return;
+  }
+
+  if (cmd === 'gate') {
+    const failOnRaw = getFlag(argv, '--fail-on');
+    const allowedSevs = new Set<FindingItem['severity']>(['CRIT', 'HIGH', 'MED', 'LOW', 'INFO']);
+    let failOn: FindingItem['severity'][] | undefined;
+    if (failOnRaw) {
+      failOn = failOnRaw
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter((s): s is FindingItem['severity'] => allowedSevs.has(s as FindingItem['severity']));
+    }
+    const changedRef = getFlag(argv, '--changed');
+    const strictCoverageGap = argv.includes('--strict-coverage');
+    const changedScan = changedRef
+      ? rt.runChangedImpactScan({ baseRef: changedRef, strict: strictCoverageGap })
+      : undefined;
+
+    const gateRes = rt.evaluateGate({
+      failOn,
+      requireVerified: argv.includes('--require-verified'),
+      strictCoverageGap,
+      changedScan,
+    });
+    if (display.mode === 'json') {
+      console.log(JSON.stringify(gateRes, null, 2));
+    } else if (display.mode === 'porcelain') {
+      console.log(`gate\t${gateRes.statusLabel}\t${gateRes.exitCode}\t${gateRes.reason}`);
+    } else {
+      console.log(`[gate] status=${gateRes.statusLabel} exitCode=${gateRes.exitCode}: ${gateRes.reason}`);
+    }
+    process.exitCode = gateRes.exitCode;
     return;
   }
 
@@ -211,91 +680,18 @@ async function main(): Promise<void> {
   if (cmd === 'ledger' && argv[1] === 'verify') {
     const verification = rt.getLedger().verify();
     console.log(JSON.stringify(verification, null, 2));
-    if (!verification.valid) process.exitCode = 1;
+    if (!verification.valid) process.exitCode = EXIT_CODES.OPERATIONAL_ERROR;
     return;
   }
 
   if (cmd === 'findings') {
-    console.log(JSON.stringify(rt.getFindings(), null, 2));
-    return;
-  }
-
-  if (cmd === 'scan') {
-    const scanner = argv[1];
-    if (!isScannerId(scanner)) {
-      printUsage();
-      process.exitCode = 1;
-      return;
-    }
-    const positional = argv[2] && !argv[2].startsWith('--') ? [argv[2]] : [];
-    const targets = [...positional, ...getFlagValues(argv, '--target')];
-    if (targets.length === 0) {
-      console.error('[karo] At least one target is required.');
-      process.exitCode = 1;
-      return;
-    }
-    if (targets.length > 20) {
-      console.error('[karo] A single scan run accepts at most 20 targets.');
-      process.exitCode = 1;
-      return;
-    }
-
-    const rateRaw = getFlag(argv, '--rate');
-    const rateLimit = getIntFlag(argv, '--rate');
-    if (rateRaw !== undefined && rateLimit === undefined) {
-      console.error('[karo] --rate must be an integer.');
-      process.exitCode = 1;
-      return;
-    }
-    const timeoutRaw = getFlag(argv, '--timeout');
-    const timeoutSec = getIntFlag(argv, '--timeout');
-    if (timeoutRaw !== undefined && timeoutSec === undefined) {
-      console.error('[karo] --timeout must be an integer.');
-      process.exitCode = 1;
-      return;
-    }
-
-    let severities: NucleiSeverity[] | undefined;
-    const severityRaw = getFlag(argv, '--severity');
-    if (severityRaw !== undefined) {
-      const parts = severityRaw.split(',').map((part) => part.trim().toLowerCase()).filter(Boolean);
-      const invalid = parts.filter((part) => !(NUCLEI_SEVERITIES as readonly string[]).includes(part));
-      if (invalid.length > 0 || parts.length === 0) {
-        console.error(`[karo] Invalid severity value(s): ${invalid.join(', ') || '(empty)'}. Allowed: ${NUCLEI_SEVERITIES.join(', ')}.`);
-        process.exitCode = 1;
-        return;
-      }
-      severities = [...new Set(parts)] as NucleiSeverity[];
-    }
-
-    if (!argv.includes('--confirm')) {
-      console.error('[karo] Active scanning requires explicit confirmation.');
-      console.error(`  Scanner: ${scanner}`);
-      console.error(`  Targets: ${targets.join(', ')}`);
-      console.error('  Re-run with --confirm to approve this exact run.');
-      process.exitCode = 2;
-      return;
-    }
-
-    const gate = rt.getApprovalGate();
-    gate.setResponder(async (prompt) => {
-      // --confirm covers this scan run only; never auto-approve any other action class.
-      if (prompt.actionClass !== 'scan' || prompt.riskClass !== 'scan') {
-        console.error(`[approval] Denied non-scan action ${prompt.riskClass}/${prompt.actionClass}; --confirm only authorizes scans.`);
-        return { requestId: prompt.id, approved: false };
-      }
-      console.error(`[approval] ${prompt.riskClass}/${prompt.actionClass} on ${prompt.origin}`);
-      console.error(`  ${prompt.summary}`);
-      return { requestId: prompt.id, approved: true };
-    });
-    const wordlist = getFlag(argv, '--wordlist');
-    const ports = getFlag(argv, '--ports');
-    try {
-      const outcome = await rt.runScopedScanner({ scanner, targets, rateLimit, timeoutSec, severities, wordlist, ports });
-      console.log(outcome.output);
-      if (!outcome.ok) process.exitCode = outcome.blocked ? 2 : 1;
-    } finally {
-      gate.setResponder(undefined);
+    const findings = rt.getFindings();
+    if (display.mode === 'sarif') {
+      console.log(JSON.stringify(rt.exportSarif(), null, 2));
+    } else if (display.mode === 'porcelain') {
+      console.log(formatPorcelainFindings(findings));
+    } else {
+      console.log(JSON.stringify(findings, null, 2));
     }
     return;
   }
@@ -321,8 +717,7 @@ async function main(): Promise<void> {
       });
       console.log(JSON.stringify(created, null, 2));
       if (!created.auditValid) {
-        console.error('[karo] WARNING: bundled audit chain did not verify; do not distribute this bundle.');
-        process.exitCode = 1;
+        process.exitCode = EXIT_CODES.OPERATIONAL_ERROR;
       }
       return;
     }
@@ -333,18 +728,10 @@ async function main(): Promise<void> {
         requirePqc: argv.includes('--require-pqc'),
       });
       console.log(JSON.stringify(result, null, 2));
-      if (!result.valid) process.exitCode = 1;
+      if (!result.valid) process.exitCode = EXIT_CODES.OPERATIONAL_ERROR;
       return;
     }
-    printUsage();
-    process.exitCode = 1;
-    return;
-  }
-
-  if (cmd === 'doctor') {
-    const diag = await runDoctorCheck(rt.getScope());
-    console.log(JSON.stringify(diag, null, 2));
-    return;
+    throw makeMissingArgError('evidence');
   }
 
   if (cmd === 'demo') {
@@ -370,9 +757,13 @@ async function main(): Promise<void> {
     const rawProvider = getFlag(argv, '--provider') ?? 'local-text';
     const allowedProviders: OcrProviderMode[] = ['local-text', 'unlimited-ocr', 'ollama-glm-ocr', 'cloud-vlm'];
     if (!allowedProviders.includes(rawProvider as OcrProviderMode)) {
-      console.error(`[karo] Invalid OCR provider '${rawProvider}'. Allowed: ${allowedProviders.join(', ')}`);
-      process.exitCode = 1;
-      return;
+      throw new KaroError({
+        code: 'KARO_CONFIG_INVALID_OCR_PROVIDER',
+        errorClass: 'config',
+        what: `Invalid OCR provider '${rawProvider}'.`,
+        why: `Allowed providers are: ${allowedProviders.join(', ')}.`,
+        fix: 'Re-run with "--provider local-text" or a documented OCR provider.',
+      });
     }
     const result = await rt.ingestOcrDocument({
       filePath: argv[2],
@@ -382,7 +773,11 @@ async function main(): Promise<void> {
       cloudOptIn: argv.includes('--cloud-opt-in'),
     });
     console.log(JSON.stringify(result, null, 2));
-    if (!result.ok) process.exitCode = result.error?.includes('blocked fail-closed') ? 2 : 1;
+    if (!result.ok) {
+      process.exitCode = result.error?.includes('blocked fail-closed')
+        ? EXIT_CODES.SCOPE_VIOLATION
+        : EXIT_CODES.OPERATIONAL_ERROR;
+    }
     return;
   }
 
@@ -390,9 +785,7 @@ async function main(): Promise<void> {
     const sub = argv[1];
     const slug = argv[2];
     if (!slug) {
-      printUsage();
-      process.exitCode = 1;
-      return;
+      throw makeMissingArgError('worktree');
     }
     if (sub === 'create') {
       const info = rt.getWorktrees().createFixWorktree(slug);
@@ -429,6 +822,7 @@ async function main(): Promise<void> {
     const accessMode = (getFlag(argv, '--mode') ?? 'workspace') as AccessMode;
     const model = getFlag(argv, '--model') ?? KARO_MODELS[0].id;
     const effort = (getFlag(argv, '--effort') ?? 'medium') as EffortLevel;
+    printTrustBannerIfHuman(rt, display);
     const result = await rt.runSecurityPrompt({
       prompt,
       model,
@@ -449,14 +843,11 @@ async function main(): Promise<void> {
   if (cmd === 'verify') {
     const findingId = argv[1];
     if (!findingId || findingId.startsWith('--')) {
-      console.error('Usage: karo verify <finding-id> [--mode baseline|replay] [--worktree <slug>] [--access-mode read-only|workspace|full] [--confirm] [--json] [--repo <dir>]');
-      process.exitCode = 1;
-      return;
+      throw makeMissingArgError('verify');
     }
     const mode = (getFlag(argv, '--mode') === 'baseline' ? 'baseline' : 'replay') as 'baseline' | 'replay';
     const worktreeSlug = getFlag(argv, '--worktree');
     const confirm = argv.includes('--confirm');
-    const jsonOut = argv.includes('--json');
     const rawAccess = getFlag(argv, '--access-mode');
     const accessMode = (
       rawAccess === 'read-only' || rawAccess === 'workspace' || rawAccess === 'full'
@@ -467,13 +858,10 @@ async function main(): Promise<void> {
     ) as 'read-only' | 'workspace' | 'full';
 
     if (!confirm) {
-      const msg = `Refusing non-interactive verification without --confirm. Re-run: karo verify ${findingId} --mode ${mode} --confirm`;
-      if (jsonOut) console.log(JSON.stringify({ ok: false, blocked: true, error: msg }));
-      else console.error(msg);
-      process.exitCode = 2;
-      return;
+      throw makeConfirmRequiredError('verify', `karo verify ${findingId} --mode ${mode} --confirm`);
     }
 
+    printTrustBannerIfHuman(rt, display);
     const gate = rt.getApprovalGate();
     gate.setResponder(async (prompt) => {
       if (prompt.actionClass !== 'verify') {
@@ -489,7 +877,7 @@ async function main(): Promise<void> {
         accessMode,
         actor: 'cli',
       });
-      if (jsonOut) {
+      if (display.mode === 'json') {
         console.log(JSON.stringify(outcome, null, 2));
       } else if (outcome.ok) {
         console.log(`[verified] ${outcome.finding.id} status=${outcome.finding.verificationStatus} (${outcome.record?.summary ?? ''})`);
@@ -497,18 +885,33 @@ async function main(): Promise<void> {
         console.error(`[${outcome.blocked ? 'blocked' : 'failed'}] ${outcome.error ?? outcome.record?.summary ?? 'Verification failed'}`);
         if (outcome.nextCommand) console.error(`Next: ${outcome.nextCommand}`);
       }
-      process.exitCode = outcome.ok ? 0 : outcome.blocked || outcome.finding.verificationStatus === 'regression' ? 2 : 1;
+      if (outcome.ok) {
+        process.exitCode = EXIT_CODES.CLEAN;
+      } else if (outcome.blocked) {
+        process.exitCode = EXIT_CODES.SCOPE_VIOLATION;
+      } else if (outcome.finding.verificationStatus === 'regression') {
+        process.exitCode = EXIT_CODES.VERIFICATION_REGRESSION;
+      } else {
+        process.exitCode = EXIT_CODES.OVER_THRESHOLD;
+      }
     } finally {
       gate.setResponder(undefined);
     }
     return;
   }
 
-  printUsage();
-  process.exitCode = 1;
+  throw new KaroError({
+    code: 'KARO_CONFIG_UNKNOWN_COMMAND',
+    errorClass: 'config',
+    what: `Unknown Karo command '${cmd}'.`,
+    why: 'No subcommand matches the first positional CLI argument.',
+    fix: 'Run "karo --help" to view available commands or "karo wizard" for a guided walkthrough.',
+  });
 }
 
 main().catch((err) => {
-  console.error('[karo] error:', err instanceof Error ? err.message : String(err));
-  process.exitCode = 1;
+  const display = resolveDisplayOptions(process.argv.slice(2));
+  const rendered = renderErrorOutput(err, display);
+  console.error(rendered.text);
+  process.exitCode = rendered.exitCode;
 });

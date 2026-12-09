@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a bug or regression in Karo
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Karo version (`karo --version`)
+      placeholder: "karo 0.2.0 (build ...)"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce & observed output
+      description: Redact any private tokens or internal URLs before posting.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`karo doctor --json` output"
+    validations:
+      required: false

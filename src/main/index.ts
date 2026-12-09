@@ -818,7 +818,7 @@ function registerIpc(): void {
       worktreeSlug: req.worktreeSlug,
       actor: 'desktop-ui',
     });
-    mainWindow?.webContents.send('karo:findings', runtime.getFindings());
+    mainWindow?.webContents.send('karo:findings-changed', runtime.getFindings());
     return {
       ok: outcome.ok,
       blocked: outcome.blocked,

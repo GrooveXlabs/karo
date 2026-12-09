@@ -14,8 +14,45 @@
     overflow: hidden;
     -webkit-tap-highlight-color: transparent;
   }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #60a5fa;
+    outline-offset: 2px;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.karo-high-contrast {
+  background-color: #000000 !important;
+  color: #ffffff !important;
+}
+
+.karo-high-contrast * {
+  border-color: rgba(255, 255, 255, 0.35) !important;
+}
+
+.karo-high-contrast button:focus-visible,
+.karo-high-contrast input:focus-visible,
+.karo-high-contrast select:focus-visible,
+.karo-high-contrast textarea:focus-visible {
+  outline: 3px solid #facc15 !important;
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

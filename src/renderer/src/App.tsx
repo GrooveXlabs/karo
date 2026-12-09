@@ -68,6 +68,7 @@ export default function App() {
 
   const [showFiles, setShowFiles] = useState(true);
   const [activeTab, setActiveTab] = useState<WorkbenchTab>('browser');
+  const [highContrast, setHighContrast] = useState(false);
 
   // Browser state
   const [browserUrl, setBrowserUrl] = useState('https://example.com');
@@ -472,13 +473,21 @@ export default function App() {
   const activeJobCount = jobs.filter((j) => j.status === 'running').length;
 
   return (
-    <div className="flex h-[100dvh] w-full flex-col bg-[#08080A] text-[#FAFAFA] text-xs">
+    <div
+      className={`flex h-[100dvh] w-full flex-col bg-[#08080A] text-[#FAFAFA] text-xs${
+        highContrast ? ' karo-high-contrast' : ''
+      }`}
+    >
+      <div className="sr-only" role="status" aria-live="polite">
+        {browserNotice ?? verifyFeedback?.text ?? ''}
+      </div>
       {/* Top Bar */}
       <header className="flex h-11 shrink-0 items-center justify-between border-b border-white/[0.08] bg-[#0F0F12] px-3">
         <div className="flex items-center gap-3">
           <span className="font-mono text-sm font-semibold tracking-tight text-white">KARO</span>
           <button
             type="button"
+            aria-label="Select Workspace Folder"
             onClick={() => void handlePickWorkspace()}
             className="flex items-center gap-1.5 rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 font-mono text-[11px] text-zinc-300 hover:border-white/20 hover:text-white"
           >
@@ -488,6 +497,7 @@ export default function App() {
 
           <button
             type="button"
+            aria-label="Configure Target Scope"
             onClick={() => setShowScopeModal(true)}
             className="flex items-center gap-1.5 rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 font-mono text-[11px] text-zinc-300 hover:border-blue-500/40"
           >
@@ -501,6 +511,19 @@ export default function App() {
         <div className="flex items-center gap-2">
           <button
             type="button"
+            aria-label="Toggle High Contrast Mode"
+            aria-pressed={highContrast}
+            onClick={() => setHighContrast((v) => !v)}
+            className={`rounded border px-2 py-1 text-[11px] ${
+              highContrast ? 'border-yellow-400 bg-yellow-950/40 text-yellow-200' : 'border-white/[0.08] text-zinc-400'
+            }`}
+          >
+            Contrast
+          </button>
+          <button
+            type="button"
+            aria-label="Toggle Workspace Files Sidebar"
+            aria-pressed={showFiles}
             onClick={() => setShowFiles((v) => !v)}
             className={`rounded border px-2 py-1 text-[11px] ${
               showFiles ? 'border-white/20 bg-white/10 text-white' : 'border-white/[0.08] text-zinc-400'
@@ -510,6 +533,7 @@ export default function App() {
           </button>
           <button
             type="button"
+            aria-label="Open Encrypted KeyVault Modal"
             onClick={() => setShowVaultModal(true)}
             className="flex items-center gap-1.5 rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 text-[11px] text-zinc-300 hover:border-white/20"
           >
@@ -698,7 +722,11 @@ export default function App() {
 
         {/* Right Workbench Pane */}
         <section className="flex w-[44%] min-w-[400px] shrink-0 flex-col bg-[#08080A]">
-          <div className="flex border-b border-white/[0.08] bg-[#0F0F12] px-2 pt-1.5">
+          <div
+            role="tablist"
+            aria-label="Workbench Views"
+            className="flex border-b border-white/[0.08] bg-[#0F0F12] px-2 pt-1.5"
+          >
             {(
               [
                 { id: 'browser', label: 'Browser', icon: Globe },
@@ -707,20 +735,39 @@ export default function App() {
                 { id: 'diff', label: 'Proof & Diff', icon: GitBranch },
                 { id: 'jobs', label: `Jobs (${activeJobCount})`, icon: Activity },
               ] as const
-            ).map((t) => {
+            ).map((t, idx, list) => {
               const Icon = t.icon;
+              const isSelected = activeTab === t.id;
               return (
                 <button
                   key={t.id}
+                  id={`tab-${t.id}`}
+                  role="tab"
+                  aria-selected={isSelected}
+                  aria-controls={`tabpanel-${t.id}`}
+                  tabIndex={isSelected ? 0 : -1}
                   type="button"
                   onClick={() => setActiveTab(t.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowRight') {
+                      const next = list[(idx + 1) % list.length]!;
+                      setActiveTab(next.id);
+                    } else if (e.key === 'ArrowLeft') {
+                      const prev = list[(idx - 1 + list.length) % list.length]!;
+                      setActiveTab(prev.id);
+                    } else if (e.key === 'Home') {
+                      setActiveTab(list[0]!.id);
+                    } else if (e.key === 'End') {
+                      setActiveTab(list[list.length - 1]!.id);
+                    }
+                  }}
                   className={`flex items-center gap-1.5 border-b-2 px-3 py-1.5 font-mono text-[11px] ${
-                    activeTab === t.id
+                    isSelected
                       ? 'border-blue-500 text-white'
                       : 'border-transparent text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>{t.label}</span>
                 </button>
               );
@@ -728,9 +775,15 @@ export default function App() {
           </div>
 
           {/* Browser Tab */}
-          <div className={`flex flex-1 flex-col ${activeTab === 'browser' ? 'flex' : 'hidden'}`}>
+          <div
+            id="tabpanel-browser"
+            role="tabpanel"
+            aria-labelledby="tab-browser"
+            className={`flex flex-1 flex-col ${activeTab === 'browser' ? 'flex' : 'hidden'}`}
+          >
             <div className="flex items-center gap-2 border-b border-white/[0.08] bg-[#0F0F12] p-2">
               <input
+                aria-label="Target URL"
                 value={browserUrl}
                 onChange={(e) => setBrowserUrl(e.target.value)}
                 onKeyDown={(e) => {
@@ -741,6 +794,7 @@ export default function App() {
               />
               <button
                 type="button"
+                aria-label="Navigate in Isolated Browser"
                 onClick={() => void handleNavigate()}
                 className="rounded border border-white/[0.08] bg-[#141418] px-2.5 py-1 font-mono text-[11px] text-zinc-200 hover:border-white/20"
               >
@@ -784,7 +838,12 @@ export default function App() {
           </div>
 
           {/* Terminal Tab */}
-          <div className={`flex flex-1 flex-col ${activeTab === 'terminal' ? 'flex' : 'hidden'}`}>
+          <div
+            id="tabpanel-terminal"
+            role="tabpanel"
+            aria-labelledby="tab-terminal"
+            className={`flex flex-1 flex-col ${activeTab === 'terminal' ? 'flex' : 'hidden'}`}
+          >
             <div className="flex items-center gap-2 border-b border-white/[0.08] bg-[#0F0F12] p-2">
               <input
                 value={termCommand}
@@ -807,7 +866,12 @@ export default function App() {
           </div>
 
           {/* Findings Tab */}
-          <div className={`flex flex-1 flex-col overflow-y-auto p-3 ${activeTab === 'findings' ? 'flex' : 'hidden'}`}>
+          <div
+            id="tabpanel-findings"
+            role="tabpanel"
+            aria-labelledby="tab-findings"
+            className={`flex flex-1 flex-col overflow-y-auto p-3 ${activeTab === 'findings' ? 'flex' : 'hidden'}`}
+          >
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] pb-2 font-mono">
               <span className="text-[11px] text-zinc-400">
                 {findings.length} finding(s) · Hybrid Ed25519 + ML-DSA-65 Evidence
@@ -883,6 +947,7 @@ export default function App() {
                       <span className="font-semibold text-white">{f.title}</span>
                       <div className="flex items-center gap-1.5">
                         <span
+                          aria-label={`Verification status ${f.verificationStatus ?? 'open'}`}
                           className={`rounded border px-1.5 py-0.5 text-[9px] uppercase tracking-wide ${
                             f.verificationStatus === 'verified'
                               ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300'
@@ -893,9 +958,10 @@ export default function App() {
                                   : 'border-white/[0.1] bg-zinc-900 text-zinc-400'
                           }`}
                         >
-                          {f.verificationStatus ?? 'open'}
+                          [{(f.verificationStatus ?? 'open').toUpperCase()}]
                         </span>
                         <span
+                          aria-label={`Severity ${f.severity}`}
                           className={`rounded px-1.5 py-0.5 text-[10px] ${
                             f.severity === 'CRIT' || f.severity === 'HIGH'
                               ? 'bg-red-950/60 text-red-300'
@@ -904,7 +970,7 @@ export default function App() {
                                 : 'bg-zinc-800 text-zinc-300'
                           }`}
                         >
-                          {f.severity}
+                          [{f.severity}]
                         </span>
                       </div>
                     </div>
@@ -936,7 +1002,12 @@ export default function App() {
           </div>
 
           {/* Proof & Diff Tab */}
-          <div className={`flex flex-1 flex-col p-3 ${activeTab === 'diff' ? 'flex' : 'hidden'}`}>
+          <div
+            id="tabpanel-diff"
+            role="tabpanel"
+            aria-labelledby="tab-diff"
+            className={`flex flex-1 flex-col p-3 ${activeTab === 'diff' ? 'flex' : 'hidden'}`}
+          >
             {(() => {
               const activeFinding = findings.find((f) => f.id === selectedFindingId) ?? findings[0];
               if (!activeFinding) return null;
@@ -1010,7 +1081,12 @@ export default function App() {
           </div>
 
           {/* Jobs Tab */}
-          <div className={`flex flex-1 flex-col overflow-y-auto p-3 ${activeTab === 'jobs' ? 'flex' : 'hidden'}`}>
+          <div
+            id="tabpanel-jobs"
+            role="tabpanel"
+            aria-labelledby="tab-jobs"
+            className={`flex flex-1 flex-col overflow-y-auto p-3 ${activeTab === 'jobs' ? 'flex' : 'hidden'}`}
+          >
             {jobs.length === 0 ? (
               <div className="font-mono text-[11px] text-zinc-500">No jobs recorded yet in this session.</div>
             ) : (
@@ -1254,12 +1330,20 @@ export default function App() {
       {/* Vault Modal */}
       {showVaultModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="w-full max-w-md rounded border border-white/[0.12] bg-[#0F0F12] p-4">
-            <h2 className="mb-2 font-mono text-sm font-semibold text-white">Encrypted KeyVault (DPAPI)</h2>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="vault-modal-heading"
+            className="w-full max-w-md rounded border border-white/[0.12] bg-[#0F0F12] p-4"
+          >
+            <h2 id="vault-modal-heading" className="mb-2 font-mono text-sm font-semibold text-white">
+              Encrypted KeyVault (OS SafeStorage)
+            </h2>
             <p className="mb-3 text-[11px] text-zinc-400">
               Your AIRouter API key is encrypted at rest via OS safeStorage and never exposed to the UI.
             </p>
             <input
+              aria-label="AIRouter API Key"
               type="password"
               value={vaultKeyInput}
               onChange={(e) => setVaultKeyInput(e.target.value)}

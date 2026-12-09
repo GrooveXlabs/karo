@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import http2 from 'node:http2';
+import net from 'node:net';
 import path from 'node:path';
+import tls from 'node:tls';
 import { DatabaseSync } from 'node:sqlite';
 import type { ScopeConfig } from '@shared/schemas';
 import { isMlDsa65Supported } from '@core/evidence/pqcSigning';
@@ -8,6 +12,40 @@ import { SCANNER_IDS, type ScannerId } from '@core/scanners/scannerPresets';
 import { probeScannerVersion, resolveScannerBinary } from '@core/scanners/scannerRunner';
 import { redactSecrets } from '@core/security/sanitizer';
 import { KARO_VERSION } from '@shared/version';
+
+export interface DoctorDiagnosticItem {
+  id: string;
+  status: 'pass' | 'warn' | 'fail';
+  summary: string;
+  fix?: string;
+}
+
+export interface DoctorCapabilitiesReport {
+  platform: NodeJS.Platform;
+  secretBackend: {
+    backend: 'dpapi' | 'keychain' | 'libsecret' | 'env-fallback';
+    available: boolean;
+    detail: string;
+  };
+  proxyBind: {
+    available: boolean;
+    detail: string;
+  };
+  dnsResolution: {
+    available: boolean;
+    detail: string;
+  };
+  tlsAndHttp2: {
+    tlsVersion: string;
+    http2Supported: boolean;
+  };
+  fixtureReachable?: {
+    url: string;
+    reachable: boolean;
+    detail: string;
+  };
+  diagnostics: DoctorDiagnosticItem[];
+}
 
 export interface DoctorCheckResult {
   karoVersion: string;
@@ -21,6 +59,7 @@ export interface DoctorCheckResult {
     ollama11434: boolean;
     unlimitedOcr10000: boolean;
   };
+  capabilities: DoctorCapabilitiesReport;
   scanners: Array<{
     id: ScannerId;
     configured: boolean;
@@ -61,16 +100,114 @@ function checkSqliteNative(): boolean {
   }
 }
 
-/** Runs non-destructive preflight diagnostics for PQC primitives, SQLite WAL, scanners, and OCR endpoints. */
+async function probeLoopbackBind(): Promise<{ available: boolean; detail: string }> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', (err) => {
+      resolve({ available: false, detail: err.message });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      server.close(() => {
+        resolve({ available: true, detail: `Ephemeral 127.0.0.1:${port} bind succeeded` });
+      });
+    });
+  });
+}
+
+async function probeLocalDns(): Promise<{ available: boolean; detail: string }> {
+  try {
+    const res = await dns.lookup('localhost');
+    return { available: true, detail: `localhost -> ${res.address}` };
+  } catch (err) {
+    return { available: false, detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function detectSecretBackend(): DoctorCapabilitiesReport['secretBackend'] {
+  if (process.platform === 'win32') {
+    return { backend: 'dpapi', available: true, detail: 'Windows DPAPI safeStorage + AIROUTER_API_KEY env supported.' };
+  }
+  if (process.platform === 'darwin') {
+    return { backend: 'keychain', available: true, detail: 'macOS Keychain safeStorage + AIROUTER_API_KEY env supported.' };
+  }
+  const hasSecretTool = fs.existsSync('/usr/bin/secret-tool') || fs.existsSync('/usr/bin/gnome-keyring-daemon');
+  return {
+    backend: hasSecretTool ? 'libsecret' : 'env-fallback',
+    available: true,
+    detail: hasSecretTool
+      ? 'Linux libsecret detected; AIROUTER_API_KEY and secretRef supported.'
+      : 'No libsecret keyring binary detected; CLI env secretRef fallback active.',
+  };
+}
+
+/** Runs non-destructive preflight diagnostics for PQC primitives, SQLite WAL, capabilities, scanners, and endpoints. */
 export async function runDoctorCheck(
   scope: ScopeConfig,
-  opts: { fetchFn?: typeof fetch } = {}
+  opts: { fetchFn?: typeof fetch; fixtureUrl?: string } = {}
 ): Promise<DoctorCheckResult> {
   const fetcher = opts.fetchFn ?? fetch;
-  const [ollama11434, unlimitedOcr10000] = await Promise.all([
+  const [ollama11434, unlimitedOcr10000, proxyBind, dnsResolution] = await Promise.all([
     probeLoopbackHttp('http://127.0.0.1:11434/api/tags', fetcher),
     probeLoopbackHttp('http://127.0.0.1:10000/v1/models', fetcher),
+    probeLoopbackBind(),
+    probeLocalDns(),
   ]);
+
+  let fixtureReachable: DoctorCapabilitiesReport['fixtureReachable'];
+  if (opts.fixtureUrl) {
+    const ok = await probeLoopbackHttp(opts.fixtureUrl, fetcher);
+    fixtureReachable = {
+      url: opts.fixtureUrl,
+      reachable: ok,
+      detail: ok ? `Fixture responded on ${opts.fixtureUrl}` : `No HTTP response from ${opts.fixtureUrl}`,
+    };
+  }
+
+  const pqcMlDsa65 = isMlDsa65Supported();
+  const pqcMlKem768 = checkMlKem768();
+  const sqliteNative = checkSqliteNative();
+  const secretBackend = detectSecretBackend();
+  const diagnostics: DoctorDiagnosticItem[] = [];
+
+  diagnostics.push(
+    pqcMlDsa65
+      ? { id: 'pqc-ml-dsa-65', status: 'pass', summary: 'FIPS 204 ML-DSA-65 signing is available.' }
+      : { id: 'pqc-ml-dsa-65', status: 'fail', summary: 'ML-DSA-65 unsupported by current Node/OpenSSL runtime.', fix: 'Upgrade to Node >= 24.0.0 LTS (see .nvmrc).' }
+  );
+  diagnostics.push(
+    sqliteNative
+      ? { id: 'sqlite-wal', status: 'pass', summary: 'Built-in node:sqlite WAL engine loaded cleanly.' }
+      : { id: 'sqlite-wal', status: 'fail', summary: 'node:sqlite unavailable.', fix: 'Use Node >= 24.0.0 where built-in node:sqlite is shipped.' }
+  );
+  diagnostics.push(
+    proxyBind.available
+      ? { id: 'egress-proxy-bind', status: 'pass', summary: proxyBind.detail }
+      : { id: 'egress-proxy-bind', status: 'fail', summary: `Cannot bind 127.0.0.1 proxy socket: ${proxyBind.detail}`, fix: 'Allow loopback TCP binds in local firewall or sandbox profile.' }
+  );
+  if (scope.allowedTargets.length === 0) {
+    diagnostics.push({
+      id: 'scope-targets',
+      status: 'warn',
+      summary: 'Scope has 0 allowedTargets (safe repo-only default).',
+      fix: 'Run "karo init --target https://staging.example.com" when ready to test remote endpoints.',
+    });
+  } else {
+    diagnostics.push({
+      id: 'scope-targets',
+      status: 'pass',
+      summary: `Scope authorizes ${scope.allowedTargets.length} target rule(s).`,
+    });
+  }
+  if (fixtureReachable && !fixtureReachable.reachable) {
+    diagnostics.push({
+      id: 'fixture-target',
+      status: 'fail',
+      summary: fixtureReachable.detail,
+      fix: `Start the local fixture server and retry: npx tsx test/fixtures/vuln-app/server.ts`,
+    });
+  }
 
   const scanners: DoctorCheckResult['scanners'] = [];
   for (const id of SCANNER_IDS) {
@@ -82,6 +219,12 @@ export async function runDoctorCheck(
     const resolved = resolveScannerBinary(id, configuredPath);
     if (!resolved.ok) {
       scanners.push({ id, configured: true, valid: false, reason: redactSecrets(resolved.reason) });
+      diagnostics.push({
+        id: `scanner-${id}`,
+        status: 'fail',
+        summary: `Configured ${id} binary failed validation.`,
+        fix: `Re-configure an absolute non-symlink binary path via "karo scope scanners --${id} <absPath>".`,
+      });
       continue;
     }
     const version = await probeScannerVersion(resolved.binary.path, id);
@@ -98,13 +241,25 @@ export async function runDoctorCheck(
     karoVersion: KARO_VERSION,
     nodeVersion: process.versions.node,
     opensslVersion: process.versions.openssl,
-    pqcMlDsa65: isMlDsa65Supported(),
-    pqcMlKem768: checkMlKem768(),
-    sqliteNative: checkSqliteNative(),
+    pqcMlDsa65,
+    pqcMlKem768,
+    sqliteNative,
     airouterKeyConfigured: Boolean(process.env.AIROUTER_API_KEY?.trim()),
     localServices: {
       ollama11434,
       unlimitedOcr10000,
+    },
+    capabilities: {
+      platform: process.platform,
+      secretBackend,
+      proxyBind,
+      dnsResolution,
+      tlsAndHttp2: {
+        tlsVersion: tls.DEFAULT_MAX_VERSION,
+        http2Supported: typeof http2.connect === 'function',
+      },
+      ...(fixtureReachable ? { fixtureReachable } : {}),
+      diagnostics,
     },
     scanners,
   };

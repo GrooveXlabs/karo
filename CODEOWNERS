@@ -1,0 +1,7 @@
+# Ownership rules aligned with ARCHITECTURE.md layer boundaries
+* @GrooveXlabs/maintainers
+/src/errors/ @GrooveXlabs/security-core
+/src/core/scope/ @GrooveXlabs/security-core
+/src/core/evidence/ @GrooveXlabs/security-core
+/src/core/network/ @GrooveXlabs/security-core
+/.github/ @GrooveXlabs/maintainers

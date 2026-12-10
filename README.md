@@ -6,6 +6,18 @@ Karo helps security engineers and application teams move from raw scan output to
 
 ---
 
+## Screenshots (`v0.2.0`)
+
+| Scoped Browser & Agent Audit | PQC Auditor & `ML-DSA-65` Evidence | Isolated Worktree Proof & Diff |
+|---|---|---|
+| ![Scoped Browser & Agent Audit](docs/media/01-studio-scoped-browser.png) | ![PQC Auditor & Signed Evidence](docs/media/02-findings-and-pqc-evidence.png) | ![Worktree Proof & Diff](docs/media/03-worktree-diff-and-verify.png) |
+
+| Scope-Enforced Terminal | Engagement Scope Policy | Encrypted KeyVault & SecretRefs |
+|---|---|---|
+| ![Scoped Terminal](docs/media/04-terminal-execution.png) | ![Scope Policy Modal](docs/media/05-engagement-scope-policy.png) | ![KeyVault & SecretRefs](docs/media/06-keyvault-secretrefs.png) |
+
+---
+
 ## 5-Minute Quickstart (Zero-Config First Run)
 
 **Prerequisite:** Node.js `>= 24.0.0` (`.nvmrc` pinned; uses built-in `node:sqlite` + OpenSSL 3.5 `ML-DSA-65`).

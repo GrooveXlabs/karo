@@ -1196,12 +1196,12 @@ export default function App() {
 
             <div className="mb-3 space-y-2 border-t border-white/[0.08] pt-3">
               <div className="flex items-center justify-between gap-2">
-                <label className="font-mono text-[11px] text-zinc-400">Scanner Presets</label>
+                <label className="shrink-0 font-mono text-[11px] text-zinc-400">Scanner Presets</label>
                 <select
                   aria-label="Scanner Mode"
                   value={scopeScannerMode}
                   onChange={(e) => setScopeScannerMode(e.target.value as ScannerMode)}
-                  className="rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[11px] text-white"
+                  className="min-w-0 max-w-[260px] rounded border border-white/[0.08] bg-[#08080A] px-2 py-1 font-mono text-[11px] text-white"
                 >
                   <option value="off">off (default)</option>
                   <option value="presets">presets (httpx, nuclei, ffuf, nmap, semgrep, gitleaks, osv)</option>

@@ -40,7 +40,7 @@ node out/cli/index.js scan .
 1. Update version across **all three synced locations** (`package.json#version`, `src/shared/version.ts#KARO_VERSION`, and top entry in `CHANGELOG.md`). Verify `test/version.test.ts` passes cleanly.
 2. Run `npm run build:schemas -- --write` if any Zod config/findings/SARIF schema changed, then re-run `npm run build:schemas` to confirm `0` drift.
 3. Commit release prep on release branch, push PR, verify `.github/workflows/ci.yml` passes across Linux, macOS, and Windows.
-4. Merge, tag `vX.Y.Z`, and push the tag (`git push origin vX.Y.Z`). `.github/workflows/release.yml` automatically builds `out/cli/index.js`, runs tests, generates `dist/SHA256SUMS.txt` + `dist/karo-provenance.slsa.json`, and creates the GitHub Release.
+4. Merge, tag `vX.Y.Z`, and push the tag (`git push origin vX.Y.Z`). `.github/workflows/release.yml` automatically builds `out/cli/index.js`, runs tests, generates `out/SHA256SUMS` + `out/provenance.intoto.jsonl`, and creates the GitHub Release.
 5. Verify SLSA provenance & Ed25519/ML-DSA-65 evidence bundle output independently using `node:crypto`.
 
 > **Signing note (`docs/deviations.md` DEV-06):** Windows Authenticode kernel/OV signing certificates are intentionally omitted in OSS distribution builds; cryptographic integrity relies on SLSA provenance, SHA-256 checksums, and hybrid ML-DSA-65 evidence signing.

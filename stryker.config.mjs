@@ -29,9 +29,11 @@ export default {
   testRunner: 'vitest',
   plugins: ['@stryker-mutator/vitest-runner'],
   vitest: {
-    configFile: 'vitest.config.ts',
+    configFile: 'vitest.mutation.config.ts',
   },
   coverageAnalysis: 'perTest',
+  ignoreStatic: true,
+  tsconfigFile: '.stryker-skip-tsconfig.json',
   mutate: mutateFiles,
   reporters: ['clear-text', 'progress'],
   thresholds: {
@@ -39,6 +41,6 @@ export default {
     low: 80,
     break: 80,
   },
-  concurrency: 2,
+  concurrency: 6,
   timeoutMS: 30000,
 };

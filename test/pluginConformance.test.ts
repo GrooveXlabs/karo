@@ -109,16 +109,27 @@ describe('PluginRegistry and plugin conformance test kit', () => {
     registry.register(scanner);
     expect(registry.has(scanner.id)).toBe(true);
     expect(registry.get(scanner.id)?.displayName).toBe('Acme Header Scanner');
+    expect(registry.list()).toHaveLength(1);
     expect(registry.list('scanner')).toHaveLength(1);
     expect(registry.list('ocr')).toHaveLength(0);
 
-    expect(() => registry.register(scanner)).toThrow(KaroError);
-    expect(() =>
-      registry.register({ ...scanner, id: 'Invalid Uppercase!' })
-    ).toThrow(/Invalid plugin identifier/);
-    expect(() =>
-      registry.register({ ...scanner, id: 'acme.old-plugin', schemaVersion: 1 })
-    ).toThrow(/schemaVersion/);
+    const expectKaroErr = (fn: () => void, code: string, whyNeedle: string, fixNeedle: string) => {
+      try {
+        fn();
+        throw new Error('Expected KaroError');
+      } catch (err) {
+        expect(err).toBeInstanceOf(KaroError);
+        const k = err as KaroError;
+        expect(k.code).toBe(code);
+        expect(k.errorClass).toBe('config');
+        expect(k.why).toContain(whyNeedle);
+        expect(k.fix).toContain(fixNeedle);
+      }
+    };
+
+    expectKaroErr(() => registry.register(scanner), 'KARO_PLUGIN_DUPLICATE', 'Duplicate', scanner.id);
+    expectKaroErr(() => registry.register({ ...scanner, id: 'Invalid Uppercase!' }), 'KARO_PLUGIN_INVALID_ID', 'Plugin IDs must match', 'lowercase');
+    expectKaroErr(() => registry.register({ ...scanner, id: 'acme.old-plugin', schemaVersion: 1 }), 'KARO_PLUGIN_SCHEMA_MISMATCH', 'Incompatible', 'schemaVersion 2');
   });
 
   it('passes all conformance checks for compliant scanner, ocr, and secret-validator plugins', async () => {

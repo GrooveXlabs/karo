@@ -182,8 +182,11 @@ function runCli(): void {
   console.log(`Verified ${getSchemaContractSpecs().length} schema contracts with 0 drift.`);
 }
 
+const resolvedMetaPath = fileURLToPath(import.meta.url);
 const isEntrypoint =
-  process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === resolvedMetaPath &&
+  resolvedMetaPath.replace(/\\/g, '/').endsWith('/src/core/config/schemaContracts.ts');
 if (isEntrypoint) {
   runCli();
 }

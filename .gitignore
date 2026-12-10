@@ -3,6 +3,7 @@ out/
 dist/
 release/
 .karo/
+.stryker-tmp/
 *.log
 .env
 .env.*

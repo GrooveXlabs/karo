@@ -435,12 +435,29 @@ describe('Karo Electron security integration (0.1.1)', () => {
         // Ignore
       }
       const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-      child.kill();
-      await Promise.race([exited, sleep(2500)]);
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          execFileSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' });
+        } catch {
+          child.kill();
+        }
+      } else {
+        child.kill();
+      }
+      await Promise.race([exited, sleep(3000)]);
+      await sleep(300);
       denied.server.close();
       allowed.server.close();
-      fs.rmSync(tmpRepo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-      fs.rmSync(tmpUser, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      try {
+        fs.rmSync(tmpRepo, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+      } catch {
+        // Best-effort temp dir cleanup on Windows file locks
+      }
+      try {
+        fs.rmSync(tmpUser, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+      } catch {
+        // Windows Defender / Chromium crashpad can briefly hold a handle in os.tmpdir() after exit
+      }
     }
   }, 90_000);
 });

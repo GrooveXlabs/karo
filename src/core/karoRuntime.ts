@@ -818,7 +818,17 @@ export class KaroRuntime {
     const imported = importSarifToFindings(rawSarif);
     const saved: FindingItem[] = [];
     for (const item of imported) {
-      saved.push(this.addFinding(item));
+      const validated = FindingItemSchema.parse(item);
+      const existingIdx = this.findings.findIndex((f) => f.id === validated.id);
+      if (existingIdx >= 0) {
+        this.findings[existingIdx] = validated;
+      } else {
+        this.findings.unshift(validated);
+      }
+      saved.push(validated);
+    }
+    if (saved.length > 0) {
+      saveFindingsSqlite(this.repoRoot, this.findings);
     }
     return saved;
   }

@@ -102,9 +102,181 @@ describe('KaroError taxonomy and exit code contract', () => {
     const scopeErr = toKaroError(new Error('Target blocked: outside allowedTargets'));
     expect(scopeErr.errorClass).toBe('scope');
     expect(scopeErr.exitCode).toBe(4);
+    expect(scopeErr.fix).toContain('karo scope show');
+
+    const ssrfErr = toKaroError(new Error('Blocked by ssrf guard'));
+    expect(ssrfErr.errorClass).toBe('scope');
+
+    const canceledErr = toKaroError(new Error('Run was canceled mid-flight'));
+    expect(canceledErr.errorClass).toBe('cancelled');
+    expect(canceledErr.fix).toContain('karo resume');
 
     const primitiveErr = toKaroError('plain error with sk-secret1234567890abcdef', 'target');
     expect(primitiveErr.errorClass).toBe('target');
     expect(primitiveErr.what).not.toContain('sk-secret1234567890abcdef');
+    expect(primitiveErr.fix).toContain('target service');
+
+    for (const [cls, snippet] of [
+      ['config', 'karo init'],
+      ['network', 'DNS resolution'],
+      ['tool', 'karo doctor'],
+      ['internal', 'karo ledger verify'],
+    ] as const) {
+      const mapped = toKaroError('failure', cls);
+      expect(mapped.code).toBe(`KARO_${cls.toUpperCase()}`);
+      expect(mapped.fix).toContain(snippet);
+      expect(mapped.why).toBe('failure');
+    }
+
+    const namedErr = new TypeError('bad arg');
+    expect(toKaroError(namedErr).why).toContain('Raised TypeError:');
+
+    // Scrubbing every pattern & depth truncation in details
+    const multi = new KaroError({
+      code: 'KARO_MULTI',
+      errorClass: 'config',
+      what: [
+        ('github_' + 'pat_1234567890abcdef12345'),
+        ('AK' + 'IAIOSFODNN7EXAMPLE'),
+        ('xo' + 'xb-123456-abcdef1234'),
+        ('gl' + 'pat-abcdef1234567890'),
+        ('np' + 'm_1234567890abcdef1234'),
+        ('py' + 'pi-AgEIcHlwaS5vcmcTest123456'),
+        ('dckr_' + 'pat_offlineTest123456'),
+        ('SG.' + 'abcdefghijkl.mnopqrstuvwxyz'),
+        ('AIz' + 'aSyDummyKeyForOfflineTests1234567'),
+        'cookie=secretcookieval',
+        'secret=mysecretval123',
+      ].join(' '),
+      why: 'check arrays & depth',
+      fix: 'retry',
+      details: {
+        arr: [('sk-' + 'live-secret1234567890'), { deep: { tooDeep: 'truncated-leaf' } }],
+        num: 42,
+      },
+    });
+    for (const leaked of [
+      ('github_' + 'pat_1234567890abcdef12345'),
+      ('AK' + 'IAIOSFODNN7EXAMPLE'),
+      ('xo' + 'xb-123456-abcdef1234'),
+      ('gl' + 'pat-abcdef1234567890'),
+      ('np' + 'm_1234567890abcdef1234'),
+      ('py' + 'pi-AgEIcHlwaS5vcmcTest123456'),
+      ('dckr_' + 'pat_offlineTest123456'),
+      ('SG.' + 'abcdefghijkl.mnopqrstuvwxyz'),
+      ('AIz' + 'aSyDummyKeyForOfflineTests1234567'),
+      'secretcookieval',
+      'mysecretval123',
+      ('sk-' + 'live-secret1234567890'),
+    ]) {
+      expect(multi.what).not.toContain(leaked);
+      expect(JSON.stringify(multi.details)).not.toContain(leaked);
+    }
+    expect(JSON.stringify(multi.details)).toContain('[TRUNCATED]');
+    expect(multi.details?.num).toBe(42);
+  });
+
+  it('formats colored output when stderr.isTTY is true and noColor is false', () => {
+    const err = new KaroError({ code: 'K', errorClass: 'config', what: 'w', why: 'y', fix: 'f' });
+    const origTty = process.stderr.isTTY;
+    Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });
+    try {
+      const colored = formatKaroError(err, { noColor: false });
+      expect(colored).toBe(
+        ['\x1b[31mWhat:\x1b[0m w', '\x1b[33mWhy:\x1b[0m y', '\x1b[36mFix:\x1b[0m f'].join('\n')
+      );
+      // noColor omitted (undefined) or true must stay plain even on a TTY
+      expect(formatKaroError(err)).toBe('What: w\nWhy: y\nFix: f');
+      expect(formatKaroError(err, {})).toBe('What: w\nWhy: y\nFix: f');
+      expect(formatKaroError(err, { noColor: true })).toBe('What: w\nWhy: y\nFix: f');
+      Object.defineProperty(process.stderr, 'isTTY', { value: false, configurable: true });
+      expect(formatKaroError(err, { noColor: false })).toBe('What: w\nWhy: y\nFix: f');
+    } finally {
+      Object.defineProperty(process.stderr, 'isTTY', { value: origTty, configurable: true });
+    }
+  });
+
+  it('serializes toJSON exactly, preserves cause and name, trims fields, and bounds field length and detail depth', () => {
+    const root = new Error('root cause');
+    const err = new KaroError({
+      code: '  KARO_PADDED  ',
+      errorClass: 'tool',
+      what: '   padded what   ',
+      why: 'why',
+      fix: 'fix',
+      cause: root,
+    });
+    expect(err.name).toBe('KaroError');
+    expect(err.code).toBe('KARO_PADDED');
+    expect(err.what).toBe('padded what');
+    expect(err.message).toBe('padded what');
+    expect(err.cause).toBe(root);
+    expect(err.details).toBeUndefined();
+    expect(err.toJSON()).toEqual({
+      code: 'KARO_PADDED',
+      errorClass: 'tool',
+      exitCode: 2,
+      what: 'padded what',
+      why: 'why',
+      fix: 'fix',
+    });
+    expect(Object.keys(err.toJSON())).not.toContain('details');
+
+    const noCause = new KaroError({ code: 'K', errorClass: 'tool', what: 'w', why: 'y', fix: 'f' });
+    expect(noCause.cause).toBeUndefined();
+    expect('cause' in noCause).toBe(false);
+
+    const long = new KaroError({ code: 'K', errorClass: 'tool', what: 'A'.repeat(1500), why: 'y', fix: 'f' });
+    expect(long.what).toHaveLength(1000);
+
+    // Scrubbing that leaves only whitespace at the edges is trimmed after replacement
+    const edge = new KaroError({ code: 'K', errorClass: 'tool', what: ('x sk-' + 'live-secret1234567890 '), why: 'y', fix: 'f' });
+    expect(edge.what).toBe('x [REDACTED_KEY]');
+
+    const withDetails = new KaroError({
+      code: 'K',
+      errorClass: 'tool',
+      what: 'w',
+      why: 'y',
+      fix: 'f',
+      details: { level1: { level2: 'kept', level2obj: { level3: 'cut' } }, list: ['a', ['b']], nil: null, flag: true, emptyStr: '' },
+    });
+    expect(withDetails.toJSON().details).toEqual({
+      level1: { level2: 'kept', level2obj: { level3: '[TRUNCATED]' } },
+      list: ['a', ['[TRUNCATED]']],
+      nil: null,
+      flag: true,
+      emptyStr: '',
+    });
+  });
+
+  it('infers error classes from exact names and individual message keywords', () => {
+    const abortNamed = new Error('stopped');
+    abortNamed.name = 'AbortError';
+    expect(toKaroError(abortNamed).errorClass).toBe('cancelled');
+    expect(toKaroError(abortNamed).why).toBe('Raised AbortError: stopped');
+
+    const timeoutNamed = new Error('slow');
+    timeoutNamed.name = 'TimeoutError';
+    expect(toKaroError(timeoutNamed).errorClass).toBe('cancelled');
+
+    const otherNamed = new Error('slow');
+    otherNamed.name = 'RangeError';
+    expect(toKaroError(otherNamed).errorClass).toBe('internal');
+
+    expect(toKaroError(new Error('job was cancelled by operator')).errorClass).toBe('cancelled');
+    expect(toKaroError(new Error('request aborted upstream')).errorClass).toBe('cancelled');
+    expect(toKaroError(new Error('host is outside allowedTargets')).errorClass).toBe('scope');
+    expect(toKaroError(new Error('blocked by SSRF policy')).errorClass).toBe('scope');
+    expect(toKaroError(new Error('target out of scope')).errorClass).toBe('scope');
+    expect(toKaroError(new Error('plain failure')).errorClass).toBe('internal');
+    expect(toKaroError('primitive scope string').errorClass).toBe('internal');
+
+    const plain = toKaroError(new Error('plain failure'));
+    expect(plain.why).toBe('plain failure');
+    expect(plain.code).toBe('KARO_INTERNAL');
+
+    const tool = toKaroError('x', 'tool');
+    expect(tool.fix).toBe('Run "karo doctor" to verify required local binaries and runtime dependencies.');
   });
 });

@@ -25,6 +25,11 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
 
+      - name: Configure Git identity for isolated worktree tests
+        run: |
+          git config --global user.name "Karo CI"
+          git config --global user.email "ci@bhaaratxa.local"
+
       - name: Install locked dependencies
         run: npm ci
 
